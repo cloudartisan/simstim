@@ -19,6 +19,7 @@ def release_elf_path() -> Path:
 sys.path.insert(0, str(ROOT / "tools"))
 import look_room
 import tap_refresh
+import room_voice
 
 BIND = os.environ.get("SIMSTIM_BIND", "127.0.0.1")
 PORT = int(os.environ.get("SIMSTIM_PORT", "18767"))
@@ -41,6 +42,35 @@ OPERATION_TIMEOUTS = {"frame": FRAME_DEADLINE_S + OPERATOR_MARGIN_S,
                       "survey": SURVEY_DEADLINE_S + OPERATOR_MARGIN_S,
                       "observe": OBSERVE_DEADLINE_S + OPERATOR_MARGIN_S}
 COMMANDS = {"status": "STATUS", "touch": "TOUCH_STATUS", "prox": "PROX_STATUS", "probe": "LOOK_PROBE", "home": "LOOK_HOME", "left": "LOOK_LEFT", "right": "LOOK_RIGHT", "up": "LOOK_UP", "down": "LOOK_DOWN", "frame": "LOOK_FRAME", "survey": "LOOK_SURVEY", "ble-diagnostics": "BLE_DIAGNOSTICS"}
+BLE_DIAG_LEGACY = re.compile(r"SIMSTIM_BLE_DIAG generation=(\d{1,10}) cause=(gap|tls|return|fragment|tx|rx|write|unknown) gap=(-?\d{1,11}) rc=(-?\d{1,11}) tx=(\d{1,10}) rx=(\d{1,10}) fragment_reject=(\d{1,10})")
+BLE_DIAG_EXTENDED = re.compile(r"SIMSTIM_BLE_DIAG generation=(\d{1,10}) cause=(gap|tls|return|fragment|tx|rx|write|unknown) gap=(-?\d{1,11}) rc=(-?\d{1,11}) tx=(\d{1,10}) rx=(\d{1,10}) fragment_reject=(\d{1,10}) write_acks=(\d{1,10}) write_seq=(\d{1,5}) write_rc=(-?\d{1,11})")
+
+
+def _parse_ble_diagnostic(line):
+    """Parse exactly the legacy or extended bounded firmware diagnostic record."""
+    match = BLE_DIAG_EXTENDED.fullmatch(line)
+    extended = match is not None
+    if match is None:
+        match = BLE_DIAG_LEGACY.fullmatch(line)
+    if match is None:
+        raise WirelessError("malformed BLE diagnostic line")
+    groups = match.groups()
+    generation, cause, gap, rc, tx, rx, rejects = groups[:7]
+    generation, gap, rc, tx, rx, rejects = map(int, (generation, gap, rc, tx, rx, rejects))
+    bounds = ((generation, 0, 0xffffffff), (gap, -0x80000000, 0x7fffffff),
+              (rc, -0x80000000, 0x7fffffff), (tx, 0, 0xffffffff),
+              (rx, 0, 0xffffffff), (rejects, 0, 0xffffffff))
+    if any(not low <= value <= high for value, low, high in bounds):
+        raise WirelessError("BLE diagnostic value out of range")
+    keys = ("generation", "first_cause", "gap_reason", "low_level_return", "tx_bytes", "rx_bytes", "fragment_rejections")
+    values = [generation, cause, gap, rc, tx, rx, rejects]
+    if extended:
+        acks, sequence, write_rc = map(int, groups[7:])
+        if acks > 0xffffffff or sequence > 0xffff or not -0x80000000 <= write_rc <= 0x7fffffff:
+            raise WirelessError("BLE diagnostic value out of range")
+        keys += ("write_acks", "write_seq", "write_rc")
+        values.extend((acks, sequence, write_rc))
+    return dict(zip(keys, values))
 
 class WirelessError(Exception): pass
 
@@ -74,6 +104,17 @@ class TLSStream:
             if not chunk: raise WirelessError('peer closed')
             self.buf.extend(chunk)
             progress_deadline=time.monotonic()+no_progress
+    def read_exact(self, n, timeout):
+        deadline = time.monotonic() + timeout
+        data = bytearray(self.buf[:n]); del self.buf[:len(data)]
+        while len(data) < n:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0: raise TimeoutError('room PCM timeout')
+            self.sock.settimeout(remaining)
+            part = self.sock.recv(min(8192,n-len(data)))
+            if not part: raise WirelessError('peer closed')
+            data.extend(part)
+        return data
     def write(self,data):
         view=memoryview(data); sent=0
         deadline=getattr(self,"command_deadline",None)
@@ -131,6 +172,21 @@ class Control:
         ev=re.fullmatch(r"TAP_EVENT (\d+) (\d+)",line)
         if ev:
             self.last_event={"count":int(ev.group(1)),"uptime_ms":int(ev.group(2)),"received_monotonic":time.monotonic()}; return None
+        begin = re.fullmatch(r"ROOM_BEGIN ([0-9a-f]{8})", line)
+        if begin:
+            room = getattr(self, 'room', None)
+            ident = begin[1]
+            if room is None or not self.connected or self.expected != self.device_id:
+                stream.write(f'ROOM_DENY {ident}\n'.encode())
+                return None
+            try:
+                room.exchange(stream, ident, getattr(self, '_owner', ''), busy=bool(getattr(self,'_active_item',None)))
+            except Exception:
+                room.reset()
+                # An interrupted binary transaction is not safe to resynchronise.
+                stream.close()
+                raise WirelessError('room exchange closed') from None
+            return None
         if line.startswith("TAP_FETCH "):
             if not re.fullmatch(r"TAP_FETCH [0-9a-f]{8}",line): raise WirelessError("malformed TAP_FETCH")
             engine=getattr(self,"voice",None)
@@ -171,10 +227,12 @@ class Control:
                         raise WirelessError('unexpected device ELF')
                     self.device_id=m.group(1); self.uptime=int(m.group(2)); self.peer=IDENTITY; self.connected=True; break
             else: raise WirelessError("exact ready banner not observed")
+            if getattr(self, 'room', None): self.room.reset()
             while True:
                 try:
                     line=self._readline(stream,.05)
                 except TimeoutError:
+                    if getattr(self, 'room', None): self.room.expire()
                     line=None
                 if line and line.startswith("TAP_CHECK "):
                     self.last_tap_check={"receipt":line[:80],"received_monotonic":time.monotonic()}
@@ -198,6 +256,7 @@ class Control:
                     self._active_item=None
                     item["done"].set(); self.pending.task_done()
         finally:
+            if getattr(self, 'room', None): self.room.reset()
             self.connected=False; self.peer="none"; self.current=None
     def execute(self,s,command):
         active=getattr(self,"_active_item",None)
@@ -213,12 +272,7 @@ class Control:
             if line=="SIMSTIM_BLE_DIAG available=0":
                 self.last_ble_diagnostic={"available":False}
                 return dict(self.last_ble_diagnostic)
-            match=re.fullmatch(r"SIMSTIM_BLE_DIAG generation=(\d+) cause=(gap|tls|return|fragment|tx|rx|write|unknown) gap=(-?\d+) rc=(-?\d+) tx=(\d+) rx=(\d+) fragment_reject=(\d+)",line)
-            if not match:
-                raise WirelessError("malformed BLE diagnostic line")
-            keys=("generation","first_cause","gap_reason","low_level_return","tx_bytes","rx_bytes","fragment_rejections")
-            values=(int(match.group(1)),match.group(2),int(match.group(3)),int(match.group(4)),int(match.group(5)),int(match.group(6)),int(match.group(7)))
-            self.last_ble_diagnostic=dict(zip(keys,values))
+            self.last_ble_diagnostic=_parse_ble_diagnostic(line)
             return dict(self.last_ble_diagnostic)
         if command=="status":
             for k,v in (("touch","TOUCH_STATUS"),("prox","PROX_STATUS")):

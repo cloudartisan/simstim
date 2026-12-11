@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
+#include "room_voice.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -40,7 +42,10 @@ static i2c_master_dev_handle_t s_touch;
 static spi_device_handle_t s_lcd;
 static bool s_ltr_ready;
 static SemaphoreHandle_t screen_lock;
+static bool portrait_visible;
+#include "idle_portrait.h"
 static uint16_t s_frame[LCD_WIDTH * LCD_HEIGHT];
+_Static_assert(sizeof(idle_portrait) == sizeof(s_frame), "portrait must fill the panel");
 
 static esp_err_t add_i2c_device(uint8_t address, uint32_t speed,
                                 i2c_master_dev_handle_t *out)
@@ -106,6 +111,13 @@ static esp_err_t init_power_and_io(void)
     ESP_RETURN_ON_ERROR(reg_write(axp, 0x90, 0xbf), TAG, "AXP write 90b");
     ESP_RETURN_ON_ERROR(reg_write(axp, 0x94, 28), TAG, "AXP write 94");
     ESP_RETURN_ON_ERROR(reg_write(axp, 0x95, 28), TAG, "AXP write 95");
+    /* Readback is diagnostic only; it does not establish optical output. */
+    uint8_t ldo_enable, backlight;
+    if (reg_read(axp, 0x90, &ldo_enable, 1, 100) == ESP_OK &&
+        reg_read(axp, 0x99, &backlight, 1, 100) == ESP_OK)
+        ESP_LOGI(TAG, "LCD backlight PMIC readback: enable=0x%02x level=0x%02x", ldo_enable, backlight);
+    else
+        ESP_LOGW(TAG, "LCD backlight PMIC readback unavailable");
     /* Charging is left in the proven default-enabled state; no NVS is used. */
 
     i2c_master_dev_handle_t aw = NULL;
@@ -324,32 +336,34 @@ static esp_err_t lcd_flush(void)
     return ESP_OK;
 }
 
-/* Compact 5x7 ASCII subset; adequate for the fixed status screen. */
+/* 5x7 glyphs used by the warning and activity cues. */
 static const uint8_t *glyph(char c)
 {
     static const uint8_t blank[5] = {0,0,0,0,0};
-    static const uint8_t digits[10][5] = {
-        {0x3e,0x51,0x49,0x45,0x3e},{0,0x42,0x7f,0x40,0},
-        {0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4b,0x31},
-        {0x18,0x14,0x12,0x7f,0x10},{0x27,0x45,0x45,0x45,0x39},
-        {0x3c,0x4a,0x49,0x49,0x30},{1,0x71,9,5,3},
-        {0x36,0x49,0x49,0x49,0x36},{6,0x49,0x49,0x29,0x1e}
-    };
     static const uint8_t letters[26][5] = {
-        {0x7e,0x11,0x11,0x11,0x7e},{0x7f,0x49,0x49,0x49,0x36},
-        {0x3e,0x41,0x41,0x41,0x22},{0x7f,0x41,0x41,0x22,0x1c},
-        {0x7f,0x49,0x49,0x49,0x41},{0x7f,9,9,9,1},{0x3e,0x41,0x49,0x49,0x7a},
-        {0x7f,8,8,8,0x7f},{0,0x41,0x7f,0x41,0},{0x20,0x40,0x41,0x3f,1},
-        {0x7f,8,0x14,0x22,0x41},{0x7f,0x40,0x40,0x40,0x40},
-        {0x7f,2,0x0c,2,0x7f},{0x7f,4,8,0x10,0x7f},{0x3e,0x41,0x41,0x41,0x3e},
-        {0x7f,9,9,9,6},{0x3e,0x41,0x51,0x21,0x5e},{0x7f,9,0x19,0x29,0x46},
-        {0x46,0x49,0x49,0x49,0x31},{1,1,0x7f,1,1},{0x3f,0x40,0x40,0x40,0x3f},
-        {0x1f,0x20,0x40,0x20,0x1f},{0x3f,0x40,0x38,0x40,0x3f},
-        {0x63,0x14,8,0x14,0x63},{7,8,0x70,8,7},{0x61,0x51,0x49,0x45,0x43}
+        ['A'-'A'] = {0x7e,0x11,0x11,0x11,0x7e},
+        ['C'-'A'] = {0x3e,0x41,0x41,0x41,0x22},
+        ['D'-'A'] = {0x7f,0x41,0x41,0x22,0x1c},
+        ['E'-'A'] = {0x7f,0x49,0x49,0x49,0x41},
+        ['F'-'A'] = {0x7f,9,9,9,1},
+        ['G'-'A'] = {0x3e,0x41,0x49,0x49,0x7a},
+        ['H'-'A'] = {0x7f,8,8,8,0x7f},
+        ['I'-'A'] = {0,0x41,0x7f,0x41,0},
+        ['K'-'A'] = {0x7f,8,0x14,0x22,0x41},
+        ['L'-'A'] = {0x7f,0x40,0x40,0x40,0x40},
+        ['M'-'A'] = {0x7f,2,0x0c,2,0x7f},
+        ['N'-'A'] = {0x7f,4,8,0x10,0x7f},
+        ['O'-'A'] = {0x3e,0x41,0x41,0x41,0x3e},
+        ['P'-'A'] = {0x7f,9,9,9,6},
+        ['R'-'A'] = {0x7f,9,0x19,0x29,0x46},
+        ['S'-'A'] = {0x46,0x49,0x49,0x49,0x31},
+        ['T'-'A'] = {1,1,0x7f,1,1},
+        ['U'-'A'] = {0x3f,0x40,0x40,0x40,0x3f},
+        ['V'-'A'] = {0x1f,0x20,0x40,0x20,0x1f},
+        ['W'-'A'] = {0x3f,0x40,0x38,0x40,0x3f},
+        ['X'-'A'] = {0x63,0x14,8,0x14,0x63},
     };
-    if (c >= '0' && c <= '9') return digits[c-'0'];
     if (c >= 'A' && c <= 'Z') return letters[c-'A'];
-    if (c == ':') { static const uint8_t colon[5]={0,0x36,0x36,0,0}; return colon; }
     if (c == '-') { static const uint8_t dash[5]={8,8,8,8,8}; return dash; }
     return blank;
 }
@@ -400,14 +414,61 @@ bool board_init(void)
     if (init_lcd() != ESP_OK) return false;
     /* Catch unexpected changes during PMIC/expander/panel bring-up before ready. */
     if (!verify_py32_vm_en_low()) return false;
-    for (size_t i = 0; i < LCD_WIDTH * LCD_HEIGHT; ++i) s_frame[i] = 0xffff;
-    draw_text(44, 45, "SIMSTIM", 6, 0xffff);
-    draw_text(42, 112, "UPTIME 0", 3, 0x07ff);
-    draw_text(42, 158, "PROX --", 2, 0xffe0);
-    draw_text(42, 190, "TOUCH --", 2, 0xffff);
-    if(lcd_flush() != ESP_OK) return false;
+    memcpy(s_frame, idle_portrait, sizeof(s_frame));
+    portrait_visible = lcd_flush() == ESP_OK;
+    if (!portrait_visible) return false;
+    ESP_LOGI(TAG, "LCD panel initialised; boot frame transmitted");
     extern bool speaker_init(i2c_master_bus_handle_t);
     return speaker_init(s_i2c);
+}
+
+/* Frame transitions hold screen_lock. Readers must see revocation before the warning
+ * transfer, without waiting on that transfer or the periodic sensor poll. */
+static atomic_uint room_phase;
+extern const uint8_t flatline_frame[] __asm__("_binary_flatline_rgb565_start");
+static int tri(unsigned t, unsigned period) {t%=period; return (int)(t<period/2?t:period-t);}
+static void pixel(unsigned x,unsigned y,uint16_t col) {
+    if(x>=320||y>=240)return;
+    uint8_t *p=(uint8_t*)s_frame+(320*y+x)*2;p[0]=col>>8;p[1]=col;
+}
+bool board_room_active(enum room_phase phase) {
+    return atomic_load(&room_phase)==phase;
+}
+bool board_room_frame(unsigned agent,enum room_phase previous,enum room_phase phase,unsigned frame) {
+    if(!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500)))return false;
+    if(!board_room_active(previous)) { xSemaphoreGive(screen_lock); return false; }
+    uint16_t counts=0; uint8_t touches=0;
+    bool healthy=poll_ltr(&counts)&&s_touch&&reg_read(s_touch,2,&touches,1,50)==ESP_OK&&touches<=1;
+    bool ok=false;
+    if(healthy){
+        memcpy(s_frame,agent?flatline_frame:idle_portrait,sizeof(s_frame));
+        uint16_t colour=agent?0x47d0:0x4dff;
+        unsigned sweep=26+frame*9%170;
+        if(agent){
+            for(unsigned x=12;x<308;x+=2)pixel(x,sweep,0x2368);
+            for(unsigned x=12;x<308;x++){
+                unsigned y=199+(phase==4?tri(x+7*frame,38):tri(x+4*frame,52)/3);
+                pixel(x,y,colour);pixel(x,y+9,0x2368);
+            }
+        } else {
+            for(unsigned x=15;x<305;x++){
+                unsigned y=207+tri(x+6*frame,60)/6;
+                if(phase==4)y+=tri(x+13*frame,24)/2;
+                pixel(x,y,colour);
+            }
+        }
+        for(unsigned y=223;y<240;y++)for(unsigned x=0;x<320;x++)pixel(x,y,0x0842);
+        draw_text(8,226,agent?"DIXIE":"WINTERMUTE",2,colour);
+        draw_text(188,226,phase==1?"LISTENING":phase==4?"SPEAKING":phase==3?"FOLLOW UP":"WORKING",2,0xffff);
+        ok=lcd_flush()==ESP_OK;
+    }
+    portrait_visible=false;
+    atomic_store(&room_phase,ok?phase:PHASE_NONE);
+    xSemaphoreGive(screen_lock);return ok;
+}
+void board_room_end(void) {
+    /* Only the synchronous control task can publish a room phase. */
+    atomic_store(&room_phase,PHASE_NONE);
 }
 
 void board_tick(uint32_t uptime_s)
@@ -416,20 +477,24 @@ void board_tick(uint32_t uptime_s)
     static uint32_t last_log_s;
     uint16_t counts = 0;
     const bool count_valid = poll_ltr(&counts);
-    for (size_t i = 0; i < LCD_WIDTH * LCD_HEIGHT; ++i) s_frame[i] = 0xffff;
-    draw_text(44, 45, "SIMSTIM", 6, 0xffff);
-    char line[32];
-    snprintf(line, sizeof(line), "UPTIME %lu", (unsigned long)uptime_s);
-    draw_text(42, 112, line, 3, 0x07ff);
-    static uint16_t peak;
-    if (count_valid && counts > peak) peak = counts;
-    if (count_valid) snprintf(line, sizeof(line), "PROX %u MAX %u", (unsigned)counts, (unsigned)peak);
-    else snprintf(line, sizeof(line), "LTR COUNT --");
-    draw_text(42, 158, line, 2, 0xffe0);
+    if (!count_valid) atomic_store(&room_phase,PHASE_NONE);
     uint8_t touches=0; bool touch_valid=s_touch && reg_read(s_touch,0x02,&touches,1,50)==ESP_OK && touches<=1;
-    draw_text(42, 190, touch_valid ? (touches ? "TOUCH 1" : "TOUCH 0") : "TOUCH --", 2, 0xffff);
-    draw_text(42, 218, "TAP UPDATE", 2, 0xffff);
-    if (lcd_flush() != ESP_OK) ESP_LOGE(TAG, "LCD refresh failed");
+    if (count_valid && touch_valid) {
+        if (!portrait_visible && board_room_active(PHASE_NONE)) {
+            memcpy(s_frame, idle_portrait, sizeof(s_frame));
+            portrait_visible = lcd_flush() == ESP_OK;
+            if (portrait_visible) ESP_LOGI(TAG, "LCD idle portrait transmitted");
+            else ESP_LOGE(TAG, "LCD idle portrait draw failed; will retry");
+        }
+    } else {
+        if (count_valid) atomic_store(&room_phase,PHASE_NONE);
+        portrait_visible = false;
+        /* Compose warnings on their own blank frame. */
+        memset(s_frame, 0xff, sizeof(s_frame));
+        if (!count_valid) draw_text(42, 158, "LTR COUNT --", 2, 0xffe0);
+        if (!touch_valid) draw_text(42, 190, "TOUCH --", 2, 0xffff);
+        if (lcd_flush() != ESP_OK) ESP_LOGE(TAG, "LCD refresh failed");
+    }
     if (uptime_s != last_log_s) {
         last_log_s = uptime_s;
         if (count_valid) ESP_LOGI(TAG, "uptime_s=%lu ltr553_counts=%u", (unsigned long)uptime_s, (unsigned)counts);
@@ -441,6 +506,8 @@ void board_tick(uint32_t uptime_s)
 /* Serial command task holds the display until the one-shot activity ends. */
 bool board_look_cue(bool camera) {
     if (!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500))) return false;
+    atomic_store(&room_phase,PHASE_NONE);
+    portrait_visible = false;
     memset(s_frame,0xff,sizeof(s_frame));
     draw_text(30,80,camera ? "CAMERA ON" : "MOVING",4,0xffe0);
     if (lcd_flush()==ESP_OK) return true;
@@ -455,3 +522,5 @@ bool board_proximity_status(uint16_t *counts, bool *saturated)
     if (saturated) *saturated = false;
     return poll_ltr(counts);
 }
+
+i2c_master_bus_handle_t board_bus(void) { return s_i2c; }

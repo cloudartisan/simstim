@@ -23,6 +23,7 @@ if(DEFINED ENV{SIMSTIM_COMPONENTS_DIR} AND NOT "$ENV{SIMSTIM_COMPONENTS_DIR}" ST
     endforeach()
     list(APPEND CMAKE_MODULE_PATH "${_simstim_aliases}/cmake_utilities")
 endif()
+list(APPEND EXTRA_COMPONENT_DIRS "$ENV{SIMSTIM_CODEC_DIR}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # Do not pull optional IDF components (Wi-Fi/Bluetooth/media/etc.) into this app.
 idf_build_set_property(MINIMAL_BUILD ON)

@@ -93,6 +93,18 @@ static bool wire_write(const char *data, size_t length)
     return sent == length && fflush(stdout) == 0;
 }
 
+bool wire_write_bytes(const void *buffer, size_t length) {
+    if(wire_owner()!=WIRE_WIFI) return false;
+    TickType_t deadline=xTaskGetTickCount()+pdMS_TO_TICKS(5500);
+    const uint8_t *bytes=buffer;
+    while(length) {
+        size_t n=length>256?256:length;
+        if(!wifi_link_write_until(wire_session(),bytes,n,deadline)) return false;
+        length-=n; bytes+=n;
+    }
+    return true;
+}
+
 int wire_vprintf(const char *format, va_list args)
 {
     char buffer[1024];
@@ -107,13 +119,15 @@ int wire_vprintf(const char *format, va_list args)
 
 int wire_broadcast_printf(const char *format, ...)
 {
-    if (!s_wire_lock || xSemaphoreTake(s_wire_lock, portMAX_DELAY) != pdTRUE) return -1;
+    /* A missed heartbeat is preferable to delaying the next safety poll or
+       interleaving with a transaction (including playback and room capture). */
+    if (!s_wire_lock || xSemaphoreTake(s_wire_lock, 0) != pdTRUE) return -1;
     char buffer[1024]; va_list args; va_start(args, format);
     int n = vsnprintf(buffer, sizeof(buffer), format, args); va_end(args);
     if (n < 0 || (size_t)n >= sizeof(buffer)) { xSemaphoreGive(s_wire_lock); return -1; }
     bool ok = fwrite(buffer, 1, (size_t)n, stdout) == (size_t)n && fflush(stdout) == 0;
     uint32_t session = wifi_link_session();
-    if (session) ok = wifi_link_write(session, buffer, (size_t)n) && ok;
+    if (session) ok = wifi_link_write_until(session, buffer, (size_t)n, xTaskGetTickCount() + 1) && ok;
     xSemaphoreGive(s_wire_lock);
     return ok ? n : -1;
 }
