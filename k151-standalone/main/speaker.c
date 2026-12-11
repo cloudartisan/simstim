@@ -49,7 +49,7 @@ static bool play_stream(const uint8_t *pcm,size_t bytes,unsigned agent){
 }
 static bool play_pcm(const uint8_t *pcm,size_t bytes){return play_stream(pcm,bytes,2);}
 bool room_play(const uint8_t *pcm,size_t bytes,unsigned agent){return play_stream(pcm,bytes,agent);}
-extern bool board_look_cue(bool camera), look_camera_capture(i2c_master_bus_handle_t), motor_look(i2c_master_bus_handle_t,const char*);
+extern bool board_look_cue(bool camera), look_camera_capture(i2c_master_bus_handle_t), motor_look(i2c_master_bus_handle_t,const char*), motor_calibration_ready(void);
 extern void board_look_end(void);
 extern bool camera_survey_begin(i2c_master_bus_handle_t bus),camera_survey_finish(void);
 extern void camera_survey_glance(unsigned index,void *ctx);
@@ -80,6 +80,14 @@ static void tap_refresh(void){expire_update();if(update_pcm){if(update_owner==wi
 static void tap_update(void){tap_refresh();}
 static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
  static TickType_t survey_completed; static bool can_speak; static wire_owner_t speak_owner; static uint32_t speak_session;
+ /* Reject motor work before any cue, camera setup or motor operation.
+    LOOK_FRAME is explicitly camera-only and does not require calibration. */
+ bool motor_command=!strcmp(cmd,"LOOK_SURVEY") || !strcmp(cmd,"LOOK_PROBE") ||
+    !strcmp(cmd,"LOOK_LEFT") || !strcmp(cmd,"LOOK_RIGHT") ||
+    !strcmp(cmd,"LOOK_UP") || !strcmp(cmd,"LOOK_DOWN") || !strcmp(cmd,"LOOK_HOME");
+ if(motor_command && !motor_calibration_ready()){
+    wire_printf("LOOK_ERROR device_calibration_missing_or_invalid\n");fflush(stdout);return;
+ }
  bool staging=!strcmp(cmd,"STAGE_UPDATE");
  if(!strcmp(cmd,"TAP_CHECK")){tap_refresh();return;}
  if(!strcmp(cmd,"TOUCH_STATUS")){uint8_t status=0;bool valid=rd(touch,2,&status,1);wire_printf("TOUCH %s %u\n",valid?(status?"PRESSED":"RELEASED"):"ERROR",valid?(unsigned)status:0);fflush(stdout);return;}
