@@ -464,7 +464,14 @@ int wifi_link_read(uint32_t session, void *buf, size_t len)
     return (int)count;
 }
 
-bool wifi_link_write(uint32_t session, const void *buf, size_t len)
+void wifi_link_abort(uint32_t session)
+{
+    taskENTER_CRITICAL(&state_lock);
+    if (session && session == current_generation) session_is_live = false;
+    taskEXIT_CRITICAL(&state_lock);
+}
+
+static bool write_chunk(uint32_t session, const void *buf, size_t len, bool timed, TickType_t deadline)
 {
     if (!buf || len == 0 || len > LINK_MAX_WRITE) return false;
     const uint8_t *bytes = buf;
@@ -477,8 +484,19 @@ bool wifi_link_write(uint32_t session, const void *buf, size_t len)
             return accepted == len;
         }
         taskEXIT_CRITICAL(&state_lock);
-        if (!live) return false;
+        if (!live || (timed && (int32_t)(deadline-xTaskGetTickCount()) <= 0)) return false;
         /* Bounded memory, lossless backpressure while the same session lives. */
         vTaskDelay(1);
     }
+}
+
+bool wifi_link_write(uint32_t session, const void *buf, size_t len)
+{
+    return write_chunk(session, buf, len, false, 0);
+}
+
+bool wifi_link_write_until(uint32_t session, const void *buf, size_t len, uint32_t deadline_ticks)
+{
+    if ((int32_t)(deadline_ticks-xTaskGetTickCount()) <= 0) return false;
+    return write_chunk(session, buf, len, true, deadline_ticks);
 }

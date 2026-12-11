@@ -9,6 +9,8 @@ void wifi_link_start(void);
 uint32_t wifi_link_session(void); /* zero = none */
 int wifi_link_read(uint32_t session, void *buf, size_t len); /* nonblocking; <0 lost */
 bool wifi_link_write(uint32_t session, const void *buf, size_t len); /* bounded */
+bool wifi_link_write_until(uint32_t session, const void *buf, size_t len, uint32_t deadline_ticks);
+void wifi_link_abort(uint32_t session);
 /* Credentials are loaded once at boot; no writes from network. */
 typedef struct { char ssid[33]; char pass[65]; uint8_t key[32]; } simstim_wifi_creds;
 bool simstim_wifi_load(simstim_wifi_creds *out);

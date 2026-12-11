@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "esp_app_desc.h"
+#include "esp_timer.h"
 #include "wifi_link.h"
 #include "wire_io.h"
 #include "freertos/FreeRTOS.h"
@@ -27,20 +28,29 @@ void app_main(void)
         elf_sha256[2*i+1] = hex[desc->app_elf_sha256[i] & 15u];
     }
     elf_sha256[64] = '\0';
-    TickType_t wake_tick = xTaskGetTickCount();
-    uint32_t uptime_s = 0;
+    const int64_t period_us = 1000000;
+    const int64_t tick_us = 1000000 / configTICK_RATE_HZ;
+    int64_t due_us = esp_timer_get_time() + period_us;
 
     for (;;) {
-        vTaskDelayUntil(&wake_tick, pdMS_TO_TICKS(1000));
-        ++uptime_s;
+        int64_t started_us;
+        while ((started_us = esp_timer_get_time()) < due_us) {
+            vTaskDelay((TickType_t)((due_us - started_us + tick_us - 1) / tick_us));
+        }
 
         if (ready) {
-            board_tick(uptime_s);
+            board_tick((uint32_t)(started_us / period_us));
         }
 
         /* The IDF app descriptor carries the real linked ELF SHA-256. */
         wire_broadcast_printf("SIMSTIM_STANDALONE sha256=%s uptime_s=%u board_ready=%u\n",
-               elf_sha256, (unsigned)uptime_s, ready ? 1U : 0U);
-        fflush(stdout);
+               elf_sha256, (unsigned)(esp_timer_get_time() / period_us), ready ? 1U : 0U);
+
+        /* Stay on the original phase, but never replay missed slots. After a
+           late wake leave at least two LTR conversion periods (2 x 100 ms). */
+        const int64_t now_us = esp_timer_get_time();
+        const int64_t earliest_us = started_us + 200000;
+        const int64_t resume_us = now_us > earliest_us ? now_us : earliest_us;
+        due_us += ((resume_us - due_us + period_us - 1) / period_us) * period_us;
     }
 }

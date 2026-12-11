@@ -17,6 +17,7 @@ int wire_read(void *buffer, size_t length); /* nonblocking; -1 means link lost *
 bool wire_read_exact(uint8_t *dst, size_t len, uint32_t timeout_ms);
 bool wire_read_line(char *line, size_t cap, uint32_t timeout_ms);
 int wire_vprintf(const char *format, va_list args);
+bool wire_write_bytes(const void *buffer, size_t length);
 int wire_printf(const char *format, ...);
 /* Atomic idle-only copy to USB and the current live WiFi generation. */
 int wire_broadcast_printf(const char *format, ...);
