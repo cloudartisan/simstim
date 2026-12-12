@@ -2,11 +2,13 @@
 from collections import deque
 from http.client import HTTPConnection
 import json
+import logging
 import re
 import struct
 import time
 import zlib
 
+LOG = logging.getLogger('simstim.room')
 MAX_IN, MAX_OUT = 256000, 320000  # 8 and 10 seconds, S16_LE/mono/16 kHz
 POST_UPLINK_SECONDS = 33  # Match firmware; never renewed by ROOM_WORK.
 PREFIX = re.compile(r'^(?:(?:hey|okay|ok) )?(?:wintermute|winter mute)(?: |$)')
@@ -88,6 +90,7 @@ class Room:
             send('DENY'); return 'denied'
         self.seen.add(ident)
         self.expire()
+        stage = 'uplink'
         try:
             send('GRANT')
             line = receive(12)
@@ -99,6 +102,7 @@ class Room:
             pcm = wire.read_exact(length, timeout=6)
             turn_end = time.monotonic() + POST_UPLINK_SECONDS
             if zlib.crc32(pcm) != crc: raise ValueError('room crc')
+            stage = 'recognise'
             self.foreground = ('recognising', 'wintermute')
             try:
                 agent, text = self.intent(self.recognise(pcm))
@@ -106,6 +110,7 @@ class Room:
                 if isinstance(pcm, bytearray): pcm[:] = bytes(len(pcm))
                 del pcm
             self.last = time.monotonic()
+            stage = 'reply_signal'
             if agent in ('again', 'quiet', 'stop'):
                 send(agent.upper()); return agent
             if agent == 'refuse':
@@ -113,14 +118,18 @@ class Room:
             else:
                 send('WORK', ' '+agent)
                 self.foreground = ('working', agent)
+                stage = 'answer'
                 response = self.answer(agent, tuple(self.history[agent]), text)
                 response = room_safe_reply(response)
+            stage = 'render'
             if time.monotonic() >= turn_end:
                 raise TimeoutError('no room render time remains')
             data = self.speak(agent, response)
             if not 320 <= len(data) <= MAX_OUT or len(data) % 2: raise ValueError('speaker length')
+            stage = 'reply_signal'
             send('SAY', ' '+agent)
             if receive(4) != f'ROOM_READY {ident}': return 'aborted'
+            stage = 'playback'
             wire.write(struct.pack('<II', len(data), zlib.crc32(data)))
             wire.write(data)
             self.foreground = ('speaker_pending', agent)
@@ -129,6 +138,10 @@ class Room:
                 self.history[agent].append((text, response))
             self.last = time.monotonic()
             return 'played'
+        except Exception:
+            # Do not log exceptions, peer IDs, prompts, transcripts or audio.
+            LOG.warning('room turn failed: %s', stage)
+            raise
         finally:
             self.foreground = None
 
