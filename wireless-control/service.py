@@ -264,6 +264,16 @@ class Control:
             if active is not None and (active.get("cancelled") or self.current is not s or time.monotonic()>=active["deadline"]):
                 raise WirelessError("device command expired; no further actuation sent")
         ensure_active()
+        if command == "room-check":
+            s.write(b"AMBIENT_LIGHT\n")
+            line = self._expect(s, ["AMBIENT "], deadline=3)
+            match = re.fullmatch(r"AMBIENT OK ([0-9]{1,5}) ([0-9]{1,5})", line)
+            if not match:
+                raise WirelessError("ambient light unavailable or invalid")
+            ch0, ch1 = map(int, match.groups())
+            if max(ch0, ch1) > 65535:
+                raise WirelessError("ambient light reading out of range")
+            return {"source": "ltr553", "ch0_counts": ch0, "ch1_counts": ch1}
         if command=="ble-diagnostics":
             s.write(b"BLE_DIAGNOSTICS\n")
             line=self._expect(s,["SIMSTIM_BLE_DIAG ","LOOK_ERROR diagnostics_"])

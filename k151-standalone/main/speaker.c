@@ -89,6 +89,13 @@ static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
     wire_printf("LOOK_ERROR device_calibration_missing_or_invalid\n");fflush(stdout);return;
  }
  bool staging=!strcmp(cmd,"STAGE_UPDATE");
+ if(!strcmp(cmd,"AMBIENT_LIGHT")){
+    extern bool board_ambient_light(uint16_t*,uint16_t*);
+    uint16_t ch0=0, ch1=0;
+    if(board_ambient_light(&ch0,&ch1)) wire_printf("AMBIENT OK %u %u\n",(unsigned)ch0,(unsigned)ch1);
+    else wire_printf("AMBIENT ERROR\n");
+    fflush(stdout);return;
+ }
  if(!strcmp(cmd,"TAP_CHECK")){tap_refresh();return;}
  if(!strcmp(cmd,"TOUCH_STATUS")){uint8_t status=0;bool valid=rd(touch,2,&status,1);wire_printf("TOUCH %s %u\n",valid?(status?"PRESSED":"RELEASED"):"ERROR",valid?(unsigned)status:0);fflush(stdout);return;}
  if(!strcmp(cmd,"PROX_STATUS")){extern bool board_proximity_status(uint16_t*,bool*);uint16_t count=0;bool saturated=false;bool valid=board_proximity_status(&count,&saturated);wire_printf("PROX %s %u %u\n",valid?"OK":"ERROR",(unsigned)count,(unsigned)saturated);fflush(stdout);return;}
