@@ -391,6 +391,34 @@ static void draw_text(int x, int y, const char *text, unsigned scale, uint16_t c
     }
 }
 
+bool board_ambient_light(uint16_t *ch0, uint16_t *ch1)
+{
+    if (!s_ltr_ready || !ch0 || !ch1) return false;
+    uint8_t raw[4], status = 0;
+    /* Put just ALS in standby, discard any previous sample, then acquire at
+       1x gain with 100 ms integration and 100 ms repetition. PS is untouched. */
+    if (reg_write(s_ltr, 0x80, 0x00) != ESP_OK ||
+        reg_read(s_ltr, 0x88, raw, sizeof(raw), 50) != ESP_OK ||
+        reg_write(s_ltr, 0x85, 0x01) != ESP_OK)
+        return false;
+    bool valid = false;
+    if (reg_write(s_ltr, 0x80, 0x01) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(120));
+        for (unsigned attempt = 0; attempt < 10; ++attempt) {
+            if (reg_read(s_ltr, 0x8c, &status, 1, 50) != ESP_OK) break;
+            if ((status & 0x84u) == 0x04u) { /* new, valid ALS data */
+                valid = reg_read(s_ltr, 0x88, raw, sizeof(raw), 50) == ESP_OK;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    if (reg_write(s_ltr, 0x80, 0x00) != ESP_OK || !valid) return false;
+    *ch1 = (uint16_t)raw[0] | ((uint16_t)raw[1] << 8);
+    *ch0 = (uint16_t)raw[2] | ((uint16_t)raw[3] << 8);
+    return true;
+}
+
 static bool poll_ltr(uint16_t *counts)
 {
     if (!s_ltr_ready || !counts) return false;

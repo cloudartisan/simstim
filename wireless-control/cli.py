@@ -3,7 +3,7 @@
 import argparse, errno, json, socket, sys, time
 
 # Only repeat non-actuating state reads. Even LOOK_PROBE powers the servo rail.
-SAFE_READS = frozenset(('touch','prox','staged-status'))
+SAFE_READS = frozenset(('touch','prox','staged-status','room-check'))
 COMMAND_TIMEOUTS = {'frame': 330, 'survey': 630, 'observe': 850}
 TRANSIENT = frozenset(('no verified device', 'expired command', 'peer closed',
                        '[Errno 104] Connection reset by peer', '[Errno 32] Broken pipe'))
@@ -49,7 +49,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--socket",type=Path,default=OPSOCK)
     sub=p.add_subparsers(dest="command",required=True)
-    for name in ("status","touch","prox","probe","left","right","up","down","home","frame","survey","observe","speak","tap-check","tap-status","staged-status","ble-diagnostics"):
+    for name in ("status","touch","prox","probe","left","right","up","down","home","frame","survey","observe","speak","tap-check","tap-status","staged-status","ble-diagnostics","room-check"):
         sub.add_parser(name)
     pub=sub.add_parser("tap-publish");pub.add_argument("id");pub.add_argument("summary")
     stage=sub.add_parser("stage"); stage.add_argument("summary")

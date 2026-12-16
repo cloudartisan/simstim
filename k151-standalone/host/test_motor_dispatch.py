@@ -22,7 +22,7 @@ typedef uint32_t TickType_t;
 typedef int wire_owner_t;
 typedef void *i2c_master_bus_handle_t;
 static bool calibrated;
-static int cues, starts, moves, frames, denied;
+static int cues, starts, moves, frames, denied, light_reads;
 static void *touch;
 static unsigned update_bytes, update_crc, update_time, update_owner, update_session;
 static uint8_t *update_pcm;
@@ -41,6 +41,9 @@ static void wire_printf(const char *fmt, ...) {
 static void tap_refresh(void) {}
 static bool rd(void *dev, int reg, uint8_t *out, size_t n) {return false;}
 bool board_proximity_status(uint16_t *n, bool *sat) {return false;}
+bool board_ambient_light(uint16_t *ch0, uint16_t *ch1) {
+    light_reads++; *ch0 = 12; *ch1 = 4; return true;
+}
 static int ble_radio_diagnostic_line(bool wifi, char *out, size_t n) {return 0;}
 static int wire_owner(void) {return WIRE_WIFI;}
 static unsigned wire_session(void) {return 1;}
@@ -60,6 +63,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     calibrated = atoi(argv[2]) != 0;
     dispatch_look(NULL, argv[1]);
+    if (!strcmp(argv[1], "AMBIENT_LIGHT") && light_reads != 1) return 3;
     printf("%d %d %d %d %d\n", cues, starts, moves, frames, denied);
     return 0;
 }
@@ -82,3 +86,4 @@ class MotorDispatch(unittest.TestCase):
                     self.assertEqual(receipt.strip(), '0 0 0 0 1')
             self.assertEqual(subprocess.check_output([program, 'LOOK_FRAME', '0'], text=True).strip(), '1 0 0 1 0')
             self.assertEqual(subprocess.check_output([program, 'LOOK_SURVEY', '1'], text=True).strip(), '1 1 1 0 0')
+            self.assertEqual(subprocess.check_output([program, 'AMBIENT_LIGHT', '0'], text=True).strip(), '0 0 0 0 0')
