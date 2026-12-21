@@ -11,14 +11,14 @@ Three build-generated Kokoro cues (`Online`, `No update`, and `Check failed`) ar
 ## Pinned dependencies and clean-clone build
 
 - ESP-IDF: **5.5.6** (exact; `dependencies.lock` pins component versions and native content hashes).
-- Direct managed components: `espressif/esp_video` 2.6.0 and `espressif/esp_cam_sensor` 2.7.0. The full resolved dependency set is in `dependencies.lock`.
+- Direct managed components: `espressif/esp_video` 2.6.0 and `espressif/esp_cam_sensor` 2.7.0. The managed dependency set is in `dependencies.lock`. The microphone also requires `espressif/esp_codec_dev` **1.5.11** as an external component via `SIMSTIM_CODEC_DIR`; it is not in that lock. Both online and offline builds need it.
 - Target: `esp32s3`; board defaults retain the K151 camera/PSRAM, flash mode/size, partition layout, TLS-PSK and USB Serial/JTAG settings.
 
 The project does not bundle Espressif component source. The IDF Component Manager downloads those dependencies using the lock file. An offline mirror is optional; when preparing one, the helper invokes the active IDF Component Manager's native directory-hash verifier against each lock hash before and after copying. It does not treat `.component_hash` as proof by itself. This requires the Python environment installed by ESP-IDF 5.5.6, so source `export.sh` before running the helper. Unsafe, broken, looping, absolute, or escaping symlinks are rejected.
 
 ### Clean checkout: install and build from scratch
 
-Use a new checkout and install ESP-IDF 5.5.6 using Espressif's [versioned setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/index.html). A standard Linux install can be prepared with these commands (install required OS packages as listed in the guide first):
+Use a new checkout and install ESP-IDF 5.5.6 using Espressif's [versioned setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/index.html). The Linux commands below also require `git`, `curl`, `unzip`, `sha256sum` and `uv` on `PATH`. Install the OS prerequisites from the guide first:
 
 ```sh
 mkdir -p "$HOME/esp"
@@ -28,15 +28,34 @@ cd "$HOME/esp/esp-idf-v5.5.6"
 . ./export.sh
 ```
 
-Then use a new project checkout. The build installs no dependencies into the repository: cue-renderer dependencies/assets are external, and IDF components are pinned in `dependencies.lock`. Only this checkout and those declared dependencies are needed; no sibling project source or pre-populated `managed_components` is required. The online build resolves components against the committed lock.
+The separately pinned codec archive is a ZIP from the Espressif Component Registry. On Linux, download and verify it before extraction; for offline use, transfer the same verified archive to the build host before this step. The final directory name must be `espressif__esp_codec_dev` because ESP-IDF uses it to resolve the component.
+
+```sh
+codec_stage=$(mktemp -d)
+curl --fail --location --output "$codec_stage/codec.zip" \
+  'https://components.espressif.com/api/downloads/?object_id=1fc3adfc-adef-47f9-bce3-12ac59c7b745&object_type=component'
+(cd "$codec_stage" && printf '%s  %s\n' \
+  '5d586f8fb66047d9c7d2740477dcb037e2271861d5a02f515a015c5dbc035259' codec.zip | sha256sum --check) || exit 1
+unzip -q "$codec_stage/codec.zip" -d "$codec_stage" || exit 1
+mv "$codec_stage/esp_codec_dev" "$codec_stage/espressif__esp_codec_dev" || exit 1
+export SIMSTIM_CODEC_DIR="$codec_stage/espressif__esp_codec_dev"
+```
+
+Keep that export for component resolution and all builds below. Use a fresh build directory each time the source revision, dependency set or build mode changes.
+
+Then use a clean checkout at the full Git commit selected for the release. Set `SIMSTIM_SOURCE_REV` to the full reviewed SHA from the release record, not the tip of a delivery branch. The cue-renderer dependencies/assets and the codec are external, and registry-managed dependencies are pinned in `dependencies.lock`. No sibling project source or pre-populated `managed_components` is required. The online build resolves registry-managed components against the committed lock.
 
 ```sh
 git clone https://github.com/cloudartisan/simstim.git simstim-clean
-cd simstim-clean/k151-standalone
+cd simstim-clean
+: "${SIMSTIM_SOURCE_REV:?set the full reviewed Git SHA from the release record}"
+git switch --detach "$SIMSTIM_SOURCE_REV" || exit 1
+test "$(git rev-parse HEAD)" = "$SIMSTIM_SOURCE_REV" || exit 1
+test -z "$(git status --porcelain)" || exit 1
+cd k151-standalone
 export IDF_PATH="$HOME/esp/esp-idf-v5.5.6"   # set to your ESP-IDF 5.5.6 installation
 . "$IDF_PATH/export.sh"
 cd ..
-python3 -m pip install --user uv
 uv venv "$HOME/.local/share/simstim/voice/render"
 uv pip install --python "$HOME/.local/share/simstim/voice/render/bin/python" \
   --require-hashes -r k151-standalone/host/requirements-cues.lock
@@ -57,6 +76,12 @@ SIMSTIM_BUILD_DIR="$HOME/.cache/simstim-k151-wifi" ./build.sh wifi
 ```
 
 Builds compile only; they do not select a serial port, flash, or activate firmware. `build.sh` keeps `SDKCONFIG` under the selected build directory and uses checked-in defaults. Keep `sdkconfig`, `sdkconfig.old`, `build/`, `managed_components/`, and generated binaries out of source control. Provisioning-specific variables are unnecessary for the default compile and no live endpoint or secret is supplied here.
+
+## Release evidence and hand-off
+
+Record the source commit, build mode, ESP-IDF version and toolchain, hashes of the lock/defaults, codec archive and the two externally supplied cue assets, and the exact build command. Record the BIN and ELF digests separately, plus the app descriptor's ELF pin and the intended target/partition. Keep generated configs, provisioned binaries, private manifests and recovery images in protected storage; record a locator rather than copying their contents to Git. A successful portable build is not evidence that a commissioned image was reproduced.
+
+[Host installation](HOST.md) and [provisioning](PROVISIONING.md) are separate from this compile. Use an approved device-specific preflight and recovery procedure before any write. Record offline tests, flash verification, authenticated reconnect and physical observations separately; one does not establish the others. The [hardware record](HARDWARE-ACCEPTANCE.md) is not a generic install or rollback approval.
 
 ### Optional component mirror
 
