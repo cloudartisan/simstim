@@ -101,7 +101,11 @@ static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
  if(!strcmp(cmd,"PROX_STATUS")){extern bool board_proximity_status(uint16_t*,bool*);uint16_t count=0;bool saturated=false;bool valid=board_proximity_status(&count,&saturated);wire_printf("PROX %s %u %u\n",valid?"OK":"ERROR",(unsigned)count,(unsigned)saturated);fflush(stdout);return;}
  if(!strcmp(cmd,"BLE_DIAGNOSTICS")){
     char line[192];
+#if CONFIG_BT_NIMBLE_ENABLED
     int n=ble_radio_diagnostic_line(wire_owner()==WIRE_WIFI,line,sizeof(line));
+#else
+    int n=0;
+#endif
     if(n<=0){wire_printf("LOOK_ERROR diagnostics_unavailable\n");return;}
     wire_printf("%s",line);fflush(stdout);return;
  }
