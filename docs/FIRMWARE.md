@@ -28,11 +28,16 @@ cd "$HOME/esp/esp-idf-v5.5.6"
 . ./export.sh
 ```
 
-Then use a new project checkout. The build installs no dependencies into the repository: cue-renderer dependencies/assets are external, and IDF components are pinned in `dependencies.lock`. Only this checkout and those declared dependencies are needed; no sibling project source or pre-populated `managed_components` is required. The online build resolves components against the committed lock.
+Then use a clean checkout at the full Git commit selected for the release. The example below pins the Room Check source baseline; substitute the reviewed SHA for a different release, not the tip of a delivery branch. The build installs no dependencies into the repository: cue-renderer dependencies/assets are external, and IDF components are pinned in `dependencies.lock`. Only this checkout and those declared dependencies are needed; no sibling project source or pre-populated `managed_components` is required. The online build resolves components against the committed lock.
 
 ```sh
 git clone https://github.com/cloudartisan/simstim.git simstim-clean
-cd simstim-clean/k151-standalone
+cd simstim-clean
+SIMSTIM_SOURCE_REV=08901994423670cc6a97e847cbc8fb844cee1494
+git switch --detach "$SIMSTIM_SOURCE_REV"
+test "$(git rev-parse HEAD)" = "$SIMSTIM_SOURCE_REV"
+test -z "$(git status --porcelain)"
+cd k151-standalone
 export IDF_PATH="$HOME/esp/esp-idf-v5.5.6"   # set to your ESP-IDF 5.5.6 installation
 . "$IDF_PATH/export.sh"
 cd ..
@@ -57,6 +62,12 @@ SIMSTIM_BUILD_DIR="$HOME/.cache/simstim-k151-wifi" ./build.sh wifi
 ```
 
 Builds compile only; they do not select a serial port, flash, or activate firmware. `build.sh` keeps `SDKCONFIG` under the selected build directory and uses checked-in defaults. Keep `sdkconfig`, `sdkconfig.old`, `build/`, `managed_components/`, and generated binaries out of source control. Provisioning-specific variables are unnecessary for the default compile and no live endpoint or secret is supplied here.
+
+## Release evidence and hand-off
+
+Record the source commit, build mode, ESP-IDF version and toolchain, hashes of the lock/defaults and the two externally supplied cue assets, and the exact build command. Record the BIN and ELF digests separately, plus the app descriptor's ELF pin and the intended target/partition. Keep generated configs, provisioned binaries, private manifests and recovery images in protected storage; record a locator rather than copying their contents to Git. A successful portable build is not evidence that a commissioned image was reproduced.
+
+[Host installation](HOST.md) and [provisioning](PROVISIONING.md) are separate from this compile. Use an approved device-specific preflight and recovery procedure before any write. Record offline tests, flash verification, authenticated reconnect and physical observations separately; one does not establish the others. The [hardware record](HARDWARE-ACCEPTANCE.md) is not a generic install or rollback approval.
 
 ### Optional component mirror
 
