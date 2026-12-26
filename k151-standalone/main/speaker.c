@@ -5,6 +5,7 @@
 #include <string.h>
 #include "wire_io.h"
 #include "room_voice.h"
+#include "remote_lease.h"
 #include "wifi_link.h"
 #include "ble_channel.h"
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "hal/usb_serial_jtag_ll.h"
 #include "driver/i2s_std.h"
 #include "driver/i2c_master.h"
@@ -21,6 +23,7 @@
 extern const uint8_t clip[] asm("_binary_online_pcm_start"), endclip[] asm("_binary_online_pcm_end");
 static i2c_master_dev_handle_t amp,touch,io;
 static i2s_chan_handle_t tx;
+static uint32_t remote_clock_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 static bool aw16(uint8_t r,uint16_t v){uint8_t b[]={r,v>>8,v};return i2c_master_transmit(amp,b,3,100)==ESP_OK;}
 static bool rd(i2c_master_dev_handle_t h,uint8_t r,uint8_t*b,size_t n){return i2c_master_transmit_receive(h,&r,1,b,n,100)==ESP_OK;}
 static bool reset_release(bool release){uint8_t b[]={0x02,0};if(!rd(io,2,b+1,1))return false;b[1]=(b[1]&~4)|(release?4:0);return i2c_master_transmit(io,b,2,100)==ESP_OK;}
@@ -154,8 +157,20 @@ static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
  if(!ok)wire_printf("LOOK_ERROR operation\n");
  fflush(stdout);
 }
-static void controls(void*bus){bool armed=false,down=false,overflow=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;if(rd(touch,2,&touches,1)&&touches<=1){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
- uint8_t c;for(int j=0;j<32;++j){int n=0;if(active)n=wire_read(&c,1);else{n=usb_serial_jtag_ll_read_rxfifo(&c,1);if(n==1){owner=WIRE_USB;session=0;}else{uint32_t candidate=wifi_link_session();if(candidate){n=wifi_link_read(candidate,&c,1);if(n>0){owner=WIRE_WIFI;session=candidate;}}}if(n>0){if(!wire_transaction_begin(owner,session)){n=0;}else active=true;}}if(n<0){wire_transaction_end();active=false;used=0;overflow=false;break;}if(n!=1)break;if(c=='\n'||c=='\r'){cmd[used]=0;if(!overflow){if(owner==WIRE_USB&&!strcmp(cmd,"WIFI_PROVISION"))simstim_wifi_provision_usb();else if(!strcmp(cmd,"SPEAK_ONLINE"))play_pcm(clip,(size_t)(endclip-clip));else dispatch_look(bus,cmd);}used=0;overflow=false;wire_transaction_end();active=false;}else if(c<32||c>126||used>=sizeof(cmd)-1)overflow=true;else cmd[used++]=(char)c;}
+static void controls(void*bus){bool armed=false,down=false,overflow=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
+ bool touch_valid=rd(touch,2,&touches,1)&&touches<=1;
+ if(touch_valid){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
+ bool local_override=!touch_valid||touches!=0||trigger||voice_trigger;
+ remote_wire_poll(local_override,remote_clock_ms());
+ uint8_t c;for(int j=0;j<32;++j){int n=0;if(active)n=wire_read(&c,1);else{n=usb_serial_jtag_ll_read_rxfifo(&c,1);if(n==1){owner=WIRE_USB;session=0;}else{uint32_t candidate=wifi_link_session();if(candidate){n=wifi_link_read(candidate,&c,1);if(n>0){owner=WIRE_WIFI;session=candidate;}}}if(n>0){if(!wire_transaction_begin(owner,session)){n=0;}else active=true;}}if(n<0){wire_transaction_end();active=false;used=0;overflow=false;break;}if(n!=1)break;if(c=='\n'||c=='\r'){cmd[used]=0;
+ if(!overflow){
+     if(!remote_wire_dispatch(cmd,local_override,remote_clock_ms)){
+         if(owner==WIRE_USB&&!strcmp(cmd,"WIFI_PROVISION"))simstim_wifi_provision_usb();
+         else if(!strcmp(cmd,"SPEAK_ONLINE"))play_pcm(clip,(size_t)(endclip-clip));
+         else dispatch_look(bus,cmd);
+     }
+ }
+ used=0;overflow=false;wire_transaction_end();active=false;}else if(c<32||c>126||used>=sizeof(cmd)-1)overflow=true;else cmd[used++]=(char)c;}
  if(voice_trigger&&!active){armed=false;down=false;idle=0;uint32_t link=wifi_link_session();if(link&&wire_transaction_begin(WIRE_WIFI,link)){room_voice_turn();wire_transaction_end();}}
  expire_update();if(trigger&&!active){armed=false;down=false;idle=0;uint32_t tap_session=wifi_link_session();wire_owner_t tap_owner=tap_session?WIRE_WIFI:WIRE_USB;if(wire_transaction_begin(tap_owner,tap_session)){static uint32_t event_count;uint32_t uptime_ms=(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS);wire_printf("TAP_EVENT %lu %lu\n",(unsigned long)++event_count,(unsigned long)uptime_ms);tap_update();wire_transaction_end();}}vTaskDelay(pdMS_TO_TICKS(40));}}
 static bool speaker_tx_init(void){

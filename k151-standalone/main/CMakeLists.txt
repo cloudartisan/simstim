@@ -5,7 +5,7 @@ if(CONFIG_BT_NIMBLE_ENABLED)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../public_config.cmake")
 idf_component_register(
-    SRCS ${ble_sources} "main.c" "board.c" "speaker.c" "mic.c" "room_voice.c" "look_camera.c" "look_motor.c" "servo_position.cpp" "wire_io.c" "wifi_link.c" "wifi_provision.c"
+    SRCS ${ble_sources} "main.c" "board.c" "speaker.c" "mic.c" "room_voice.c" "look_camera.c" "look_motor.c" "servo_position.cpp" "wire_io.c" "wifi_link.c" "wifi_provision.c" "remote_lease.c" "remote_wire.c"
     EMBED_FILES "flatline.rgb565" "online.pcm" "no_update.pcm" "check_failed.pcm"
     INCLUDE_DIRS "." ${ble_dir}
     REQUIRES

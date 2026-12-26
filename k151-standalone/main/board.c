@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include "room_voice.h"
+#include "remote_lease.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -453,6 +454,28 @@ bool board_init(void)
 /* Frame transitions hold screen_lock. Readers must see revocation before the warning
  * transfer, without waiting on that transfer or the periodic sensor poll. */
 static atomic_uint room_phase;
+static atomic_bool remote_visible;
+/* Protected by screen_lock; updated by the existing sensor sampler only. */
+static bool panel_inputs_healthy;
+
+bool board_remote_shown(void) { return atomic_load(&remote_visible); }
+void board_remote_hide(void) { atomic_store(&remote_visible, false); }
+
+bool board_remote_show(void)
+{
+    if (!xSemaphoreTake(screen_lock, pdMS_TO_TICKS(100))) return false;
+    bool ok = false;
+    if (panel_inputs_healthy && atomic_load(&room_phase) == PHASE_NONE) {
+        portrait_visible = false;
+        memset(s_frame, 0xff, sizeof(s_frame));
+        draw_text(40, 70, "REMOTE", 4, 0xffff);
+        draw_text(40, 120, "MEDIA OFF", 4, 0xffff);
+        ok = lcd_flush() == ESP_OK;
+    }
+    atomic_store(&remote_visible, ok);
+    xSemaphoreGive(screen_lock);
+    return ok;
+}
 extern const uint8_t flatline_frame[] __asm__("_binary_flatline_rgb565_start");
 static int tri(unsigned t, unsigned period) {t%=period; return (int)(t<period/2?t:period-t);}
 static void pixel(unsigned x,unsigned y,uint16_t col) {
@@ -465,6 +488,7 @@ bool board_room_active(enum room_phase phase) {
 bool board_room_frame(unsigned agent,enum room_phase previous,enum room_phase phase,unsigned frame) {
     if(!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500)))return false;
     if(!board_room_active(previous)) { xSemaphoreGive(screen_lock); return false; }
+    board_remote_hide();
     uint16_t counts=0; uint8_t touches=0;
     bool healthy=poll_ltr(&counts)&&s_touch&&reg_read(s_touch,2,&touches,1,50)==ESP_OK&&touches<=1;
     bool ok=false;
@@ -507,8 +531,10 @@ void board_tick(uint32_t uptime_s)
     const bool count_valid = poll_ltr(&counts);
     if (!count_valid) atomic_store(&room_phase,PHASE_NONE);
     uint8_t touches=0; bool touch_valid=s_touch && reg_read(s_touch,0x02,&touches,1,50)==ESP_OK && touches<=1;
+    panel_inputs_healthy = count_valid && touch_valid && touches == 0;
+    if (!panel_inputs_healthy) board_remote_hide();
     if (count_valid && touch_valid) {
-        if (!portrait_visible && board_room_active(PHASE_NONE)) {
+        if (!portrait_visible && board_room_active(PHASE_NONE) && !board_remote_shown()) {
             memcpy(s_frame, idle_portrait, sizeof(s_frame));
             portrait_visible = lcd_flush() == ESP_OK;
             if (portrait_visible) ESP_LOGI(TAG, "LCD idle portrait transmitted");
@@ -534,6 +560,7 @@ void board_tick(uint32_t uptime_s)
 /* Serial command task holds the display until the one-shot activity ends. */
 bool board_look_cue(bool camera) {
     if (!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500))) return false;
+    board_remote_hide();
     atomic_store(&room_phase,PHASE_NONE);
     portrait_visible = false;
     memset(s_frame,0xff,sizeof(s_frame));
