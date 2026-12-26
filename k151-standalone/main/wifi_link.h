@@ -7,6 +7,10 @@
  * No API falls back to another transport on failure. */
 void wifi_link_start(void);
 uint32_t wifi_link_session(void); /* zero = none */
+/* Unlike wifi_link_session(), never returns a BLE session generation. */
+uint32_t wifi_link_authenticated_wifi(void);
+/* Atomic, non-blocking enqueue on the exact Wi-Fi generation, never BLE. */
+bool wifi_link_try_write_wifi(uint32_t session, const void *buf, size_t len);
 int wifi_link_read(uint32_t session, void *buf, size_t len); /* nonblocking; <0 lost */
 bool wifi_link_write(uint32_t session, const void *buf, size_t len); /* bounded */
 bool wifi_link_write_until(uint32_t session, const void *buf, size_t len, uint32_t deadline_ticks);

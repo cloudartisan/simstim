@@ -48,6 +48,7 @@ static TaskHandle_t link_task_handle;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t current_generation;
 static bool session_is_live;
+static bool session_is_wifi;
 static bool start_requested;
 static bool wifi_initialized;
 static esp_tls_t *tls;
@@ -85,11 +86,12 @@ static size_t stream_get(byte_stream_t *stream, uint8_t *dst, size_t len)
     return count;
 }
 
-static void set_session(uint32_t generation, bool live)
+static void set_session(uint32_t generation, bool live, bool wifi)
 {
     taskENTER_CRITICAL(&state_lock);
     current_generation = generation;
     session_is_live = live;
+    session_is_wifi = live && wifi;
     taskEXIT_CRITICAL(&state_lock);
 }
 
@@ -111,6 +113,7 @@ static uint32_t next_generation(void)
     if (generation == 0) generation = 1;
     current_generation = generation;
     session_is_live = false;
+    session_is_wifi = false;
     stream_reset(&tx_stream);
     stream_reset(&rx_stream);
     taskEXIT_CRITICAL(&state_lock);
@@ -237,7 +240,7 @@ static void try_ble(const uint8_t key[32])
 {
 #if CONFIG_BT_NIMBLE_ENABLED
     if (!ble_channel_open(key, 15000)) return;
-    uint32_t gen=next_generation(); set_session(gen,true);
+    uint32_t gen=next_generation(); set_session(gen,true,false);
     uint8_t in[512], out[512]; size_t have=0, off=0;
     TickType_t last_tx=xTaskGetTickCount();
     while (session_matches(gen)) {
@@ -259,7 +262,7 @@ static void try_ble(const uint8_t key[32])
         }
         if(!progress)vTaskDelay(1);
     }
-    set_session(gen,false); ble_channel_close();
+    set_session(gen,false,false); ble_channel_close();
 #else
     (void)key;
 #endif
@@ -300,7 +303,7 @@ static void network_task(void *arg)
 
         uint32_t generation = next_generation();
         if (connect_tls(psk) != 0) {
-            set_session(generation, false);
+            set_session(generation, false, false);
             try_ble(psk);
             vTaskDelay(pdMS_TO_TICKS(backoff_ms));
             if (backoff_ms < 30000) backoff_ms *= 2;
@@ -308,11 +311,11 @@ static void network_task(void *arg)
         }
         int sockfd = -1;
         if (!tls_set_nonblocking(&sockfd)) {
-            set_session(generation, false);
+            set_session(generation, false, false);
             close_tls();
             continue;
         }
-        set_session(generation, true);
+        set_session(generation, true, true);
         backoff_ms = 1000;
 
         bool connected = true;
@@ -398,7 +401,7 @@ static void network_task(void *arg)
             }
         }
 
-        set_session(generation, false);
+        set_session(generation, false, false);
         close_tls();
         taskENTER_CRITICAL(&state_lock);
         stream_reset(&tx_stream);
@@ -450,6 +453,14 @@ uint32_t wifi_link_session(void)
     return generation;
 }
 
+uint32_t wifi_link_authenticated_wifi(void)
+{
+    taskENTER_CRITICAL(&state_lock);
+    uint32_t generation = session_is_live && session_is_wifi ? current_generation : 0;
+    taskEXIT_CRITICAL(&state_lock);
+    return generation;
+}
+
 int wifi_link_read(uint32_t session, void *buf, size_t len)
 {
     if (!buf || len == 0) return -1;
@@ -462,6 +473,17 @@ int wifi_link_read(uint32_t session, void *buf, size_t len)
     size_t count = stream_get(&rx_stream, buf, len);
     taskEXIT_CRITICAL(&state_lock);
     return (int)count;
+}
+
+bool wifi_link_try_write_wifi(uint32_t session, const void *buf, size_t len)
+{
+    if (session == 0 || !buf || len == 0 || len > LINK_MAX_WRITE) return false;
+    taskENTER_CRITICAL(&state_lock);
+    bool accepted = session_is_live && session_is_wifi && current_generation == session &&
+                    stream_free(&tx_stream) >= len;
+    if (accepted) accepted = stream_put(&tx_stream, buf, len) == len;
+    taskEXIT_CRITICAL(&state_lock);
+    return accepted;
 }
 
 void wifi_link_abort(uint32_t session)
