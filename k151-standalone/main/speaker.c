@@ -176,27 +176,34 @@ static bool rc2_between_frames(void) { return rc2_controls_live() && rc2_touch_c
  * only complete, ordered blocks are drained into this bounded RAM staging area. */
 static uint8_t *rc2_pcm;
 static size_t rc2_pcm_used;
-static bool rc2_mic_owned;
+static bool rc2_mic_owned, rc2_mic_fault;
 static rc2_guard_t rc2_capture_live;
 
 static bool rc2_audio_stop(void)
 {
-    bool ok = true;
-    if (rc2_mic_owned) {
-        ok = mic_close();
-        ok = room_mic_release() && ok;
-        rc2_mic_owned = false;
-    }
     if (rc2_pcm) {
         mbedtls_platform_zeroize(rc2_pcm, RC2_AUDIO_MAX);
         free(rc2_pcm);
         rc2_pcm = NULL;
     }
     rc2_pcm_used = 0;
-    return ok;
+    if (!rc2_mic_owned) return !rc2_mic_fault;
+    rc2_mic_owned = false;
+    if (!mic_close()) {
+        /* Driver handles may be gone without RX stopping. Do not reopen the
+         * speaker on the same peripheral or remove the panel's mic warning. */
+        rc2_mic_fault = true;
+        return false;
+    }
+    board_rc2_mic_pending(false);
+    return room_mic_release();
 }
 
-static void rc2_audio_cleanup(void) { (void)rc2_audio_stop(); }
+static bool rc2_audio_cleanup(void)
+{
+    (void)rc2_audio_stop(); // TX restore is not a microphone-off acknowledgement.
+    return !rc2_mic_fault;
+}
 
 static bool rc2_audio_drain(rc2_guard_t guard)
 {
@@ -235,6 +242,7 @@ static bool rc2_execute(rc2_command_t command, rc2_media_t **out, rc2_guard_t gu
         rc2_pcm = heap_caps_malloc(RC2_AUDIO_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!rc2_pcm || !guard() || !room_mic_acquire()) return false;
         rc2_mic_owned = true;
+        board_rc2_mic_pending(true);
         if (!mic_open_console(guard)) return false;
     }
     rc2_media_t *media = heap_caps_malloc(sizeof *media, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

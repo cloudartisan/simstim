@@ -165,7 +165,10 @@ bool board_remote_show(void) { ++faults; return false; }
 bool board_rc2_show(void)
 { if (!browser_mode || remote_cue) { ++faults; return false; } return remote_cue = true; }
 bool board_remote_shown(void) { return remote_cue; }
-void board_remote_hide(void) { if (!remote_cue || console_rx) ++faults; remote_cue = false; }
+static bool mic_pending;
+void board_rc2_mic_pending(bool pending) { mic_pending = pending; }
+void board_remote_hide(void)
+{ if (!remote_cue || (console_rx && !mic_pending)) ++faults; remote_cue = false; }
 bool room_touch(void) { return false; }
 bool board_room_active(enum room_phase phase) { return phase == panel; }
 bool board_room_frame(unsigned agent, enum room_phase previous, enum room_phase phase, unsigned frame)
@@ -191,7 +194,14 @@ int mic_read_console(int16_t samples[SAMPLES])
     next_pcm += 20;
     return 1;
 }
-bool mic_close(void) { if (console_rx) ++mic_closes; console_rx = false; return true; }
+static unsigned fail_close_at;
+void joined_fail_mic_close(unsigned attempt) { fail_close_at = attempt; }
+bool mic_close(void)
+{
+    if (console_rx && ++mic_closes == fail_close_at) return false;
+    console_rx = false;
+    return true;
+}
 bool mic_frame(int16_t samples[SAMPLES])
 {
     /* Four voiced frames, then silence; the follow-up leg is all quiet. */
@@ -305,7 +315,10 @@ unsigned joined_browser(int fd)
     run_channel(&conn, bound, pair);
     active_controls();
     browser_mode = false;
-    if (remote_cue) ++faults;
+    if (remote_cue && !fail_close_at) ++faults;
     return remote_media;
 }
 unsigned joined_moves(void) { return remote_moves; }
+bool joined_mic_still_active(void) { return console_rx; }
+bool joined_mic_warning(void) { return mic_pending && !remote_cue; }
+bool joined_pcm_wiped(void) { return !rc2_pcm && !rc2_pcm_used && !response; }

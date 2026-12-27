@@ -455,16 +455,19 @@ bool board_init(void)
  * transfer, without waiting on that transfer or the periodic sensor poll. */
 static atomic_uint room_phase;
 static atomic_bool remote_visible;
+/* An RX shutdown warning survives consent revocation and sensor warnings. */
+static atomic_bool rc2_mic_pending;
 /* Protected by screen_lock; updated by the existing sensor sampler only. */
 static bool panel_inputs_healthy;
 
 bool board_remote_shown(void) { return atomic_load(&remote_visible); }
 void board_remote_hide(void) { atomic_store(&remote_visible, false); }
+void board_rc2_mic_pending(bool pending) { atomic_store(&rc2_mic_pending, pending); }
 
 static bool show_remote(bool active_console)
 {
     if (!xSemaphoreTake(screen_lock, pdMS_TO_TICKS(100))) return false;
-    if (active_console && board_remote_shown()) {
+    if (atomic_load(&rc2_mic_pending) || (active_console && board_remote_shown())) {
         xSemaphoreGive(screen_lock);
         return false;
     }
@@ -493,7 +496,9 @@ bool board_room_active(enum room_phase phase) {
 }
 bool board_room_frame(unsigned agent,enum room_phase previous,enum room_phase phase,unsigned frame) {
     if(!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500)))return false;
-    if(!board_room_active(previous)) { xSemaphoreGive(screen_lock); return false; }
+    if(atomic_load(&rc2_mic_pending) || !board_room_active(previous)) {
+        xSemaphoreGive(screen_lock); return false;
+    }
     board_remote_hide();
     uint16_t counts=0; uint8_t touches=0;
     bool healthy=poll_ltr(&counts)&&s_touch&&reg_read(s_touch,2,&touches,1,50)==ESP_OK&&touches<=1;
@@ -539,8 +544,10 @@ void board_tick(uint32_t uptime_s)
     uint8_t touches=0; bool touch_valid=s_touch && reg_read(s_touch,0x02,&touches,1,50)==ESP_OK && touches<=1;
     panel_inputs_healthy = count_valid && touch_valid && touches == 0;
     if (!panel_inputs_healthy) board_remote_hide();
-    if (count_valid && touch_valid) {
-        if (!portrait_visible && board_room_active(PHASE_NONE) && !board_remote_shown()) {
+    const bool shown = board_remote_shown();
+    const bool mic_warning = !shown && atomic_load(&rc2_mic_pending);
+    if (count_valid && touch_valid && !mic_warning) {
+        if (!portrait_visible && board_room_active(PHASE_NONE) && !shown) {
             memcpy(s_frame, idle_portrait, sizeof(s_frame));
             portrait_visible = lcd_flush() == ESP_OK;
             if (portrait_visible) ESP_LOGI(TAG, "LCD idle portrait transmitted");
@@ -551,6 +558,7 @@ void board_tick(uint32_t uptime_s)
         portrait_visible = false;
         /* Compose warnings on their own blank frame. */
         memset(s_frame, 0xff, sizeof(s_frame));
+        if (mic_warning) draw_text(30, 90, "MIC MAY BE ON", 3, 0xffe0);
         if (!count_valid) draw_text(42, 158, "LTR COUNT --", 2, 0xffe0);
         if (!touch_valid) draw_text(42, 190, "TOUCH --", 2, 0xffff);
         if (lcd_flush() != ESP_OK) ESP_LOGE(TAG, "LCD refresh failed");
@@ -566,6 +574,7 @@ void board_tick(uint32_t uptime_s)
 /* Serial command task holds the display until the one-shot activity ends. */
 bool board_look_cue(bool camera) {
     if (!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500))) return false;
+    if (atomic_load(&rc2_mic_pending)) { xSemaphoreGive(screen_lock); return false; }
     board_remote_hide();
     atomic_store(&room_phase,PHASE_NONE);
     portrait_visible = false;

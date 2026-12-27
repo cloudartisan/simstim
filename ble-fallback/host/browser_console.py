@@ -36,7 +36,7 @@ _PAGE = '''<!doctype html>
 <title>SIMSTIM console</title></head>
 <body><main>
 <h1>SIMSTIM console</h1>
-<p id="status" role="status">Media off</p>
+<p id="status" role="status">Not streaming in this tab</p>
 <p><button type="button" id="start" disabled>Start</button>
 <button type="button" id="stop" disabled>Stop</button></p>
 <canvas width="160" height="120" aria-label="Live SIMSTIM camera"></canvas>
@@ -182,7 +182,7 @@ _SCRIPT = '''
       // instead of waiting for each audio buffer to finish playing.
       run.poll = setTimeout(() => pump(run), 20);
     } catch (_) {
-      if (current === run) finish('Connection or media failed');
+      if (current === run) finish('Connection or media failed; device mic off not confirmed');
     }
   }
   start.addEventListener('click', async () => {
@@ -193,14 +193,15 @@ _SCRIPT = '''
     stop.disabled = false;
     status.textContent = 'Starting';
     try {
-      run.openTimer = setTimeout(() => finish('Audio unavailable'), deadline);
+      run.openTimer = setTimeout(() => finish('Audio unavailable; device mic off not confirmed'), deadline);
       run.audio = new AudioContext();
       await run.audio.resume();
       clearTimeout(run.openTimer);
       if (!currentRun(run)) return;
       if (run.audio.state !== 'running') throw new Error('audio unavailable');
       run.audio.addEventListener('statechange', () => {
-        if (current === run && run.audio.state !== 'running') finish('Audio unavailable');
+        if (current === run && run.audio.state !== 'running')
+          finish('Audio unavailable; device mic off not confirmed');
       });
       await request(run, 'start');
       if (!currentRun(run)) return;
@@ -209,17 +210,17 @@ _SCRIPT = '''
       moves.forEach(button => { button.disabled = false; });
       pump(run);
     } catch (_) {
-      if (current === run) finish('Start failed');
+      if (current === run) finish('Start failed; device mic off not confirmed');
     }
   });
-  stop.addEventListener('click', () => finish('Media off'));
+  stop.addEventListener('click', () => finish('Browser media cleared; device mic off not confirmed'));
   moves.forEach(button => button.addEventListener('click', () => {
     if (current?.live && !document.hidden) current.move = button.dataset.move;
   }));
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && current) finish('Tab hidden; media off');
+    if (document.hidden && current) finish('Tab hidden; device mic off not confirmed');
   });
-  window.addEventListener('pagehide', () => finish('Media off'));
+  window.addEventListener('pagehide', () => finish('Browser media cleared; device mic off not confirmed'));
   start.disabled = !ctx || typeof AudioContext === 'undefined';
 })();
 '''

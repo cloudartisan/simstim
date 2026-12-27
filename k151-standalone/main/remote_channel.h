@@ -32,11 +32,13 @@ bool rc2_controls_poll(bool local_override, rc2_guard_t touch_clear,
                        rc2_execute_t execute, void *context);
 bool rc2_controls_observe(bool local_override);
 bool rc2_controls_live(void);
-void rc2_controls_set_cleanup(void (*cleanup)(void));
+void rc2_controls_set_cleanup(bool (*cleanup)(void));
 void rc2_controls_fail(void);
 void rc2_local_begin(void);
 void rc2_local_end(void);
 bool board_rc2_show(void);
+/* Separate from consent: keep a local indication until RX is confirmed off. */
+void board_rc2_mic_pending(bool pending);
 
 /* Fixed-size wire records: no terminating NUL. */
 static inline void rc2_offer(char out[RC2_OFFER_SIZE], const uint8_t nonce[16])

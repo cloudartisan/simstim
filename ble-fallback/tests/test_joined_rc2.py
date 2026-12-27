@@ -64,6 +64,12 @@ def compile_firmware(build):
     lib.joined_run.restype = C.c_uint
     lib.joined_browser.argtypes = (C.c_int,)
     lib.joined_browser.restype = C.c_uint
+    lib.joined_fail_mic_close.argtypes = (C.c_uint,)
+    lib.joined_fail_mic_close.restype = None
+    for name in ('joined_mic_still_active', 'joined_mic_warning', 'joined_pcm_wiped'):
+        func = getattr(lib, name)
+        func.argtypes = ()
+        func.restype = C.c_bool
     for name in ('joined_taps', 'joined_holds', 'joined_faults', 'joined_moves',
                  'joined_mic_opens', 'joined_mic_closes'):
         func = getattr(lib, name)
@@ -124,8 +130,17 @@ class JoinedFirmwareRC2(unittest.TestCase):
         self.exercise((2, 1))
 
     def test_chromium_through_daemon_and_native_controls(self):
+        self.exercise_browser()
+
+    def test_chromium_stop_preserves_warning_on_unconfirmed_mic_shutdown(self):
+        self.exercise_browser(fault='stop')
+
+    def test_chromium_peer_loss_preserves_warning_on_unconfirmed_mic_shutdown(self):
+        self.exercise_browser(fault='loss')
+
+    def exercise_browser(self, fault=None):
         try:
-            from playwright.sync_api import sync_playwright
+            from playwright.sync_api import expect, sync_playwright
         except ImportError:
             self.skipTest('Playwright is not installed')
         playwright = self.enterContext(sync_playwright())
@@ -134,6 +149,8 @@ class JoinedFirmwareRC2(unittest.TestCase):
             self.skipTest('Chromium is not installed')
         build = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='.joined-rc2-', dir=ROOT)))
         native = compile_firmware(build)
+        if fault:
+            native.joined_fail_mic_close(2)  # After successful Home pause and fresh capture.
         control = dual.SharedControl(state_path=build / 'unused.json')
         control.expected, control.console_enabled = PIN, True
         primary, primary_thread = self.connect(control, False)
@@ -143,7 +160,11 @@ class JoinedFirmwareRC2(unittest.TestCase):
         @IO
         def tx(channel, address, length):
             try:
-                self.send_fragments(peers[channel], C.string_at(address, length))
+                # ESP's test shim already fragments each RC2 write (including
+                # the binary body). Avoid subdividing every fragment into many
+                # more TLS records and making driver deadlines CPU-dependent.
+                peers[channel].settimeout(2)
+                peers[channel].sendall(C.string_at(address, length))
                 return length
             except OSError:
                 return -1
@@ -266,9 +287,13 @@ class JoinedFirmwareRC2(unittest.TestCase):
                     break
                 page.wait_for_timeout(50)
             self.assertTrue(page.evaluate(restarted), page.locator('#status').inner_text())
-            with page.expect_response(lambda r: r.url.endswith('/api/stop')) as stop:
-                page.get_by_role('button', name='Stop', exact=True).click()
-            self.assertEqual(stop.value.status, 204)
+            if fault == 'loss':
+                control.retire_console()  # Peer loss, without a browser Stop.
+                expect(page.locator('#status')).to_contain_text('failed')
+            else:
+                with page.expect_response(lambda r: r.url.endswith('/api/stop')) as stop:
+                    page.get_by_role('button', name='Stop', exact=True).click()
+                self.assertEqual(stop.value.status, 204)  # Relay revocation only.
             self.assertEqual(page.evaluate(pixel), [0, 0, 0, 0])
             self.assert_retired(secondary)
             self.join_thread(thread)
@@ -276,8 +301,25 @@ class JoinedFirmwareRC2(unittest.TestCase):
             self.assertEqual(native.joined_moves(), 1)
             self.assertEqual(native.joined_mic_opens(), 2)
             self.assertEqual(native.joined_mic_closes(), 2)
-            self.assertEqual(native.joined_faults(), 0)
+            self.assertEqual(native.joined_mic_still_active(), bool(fault))
+            self.assertTrue(native.joined_pcm_wiped())
+            self.assertEqual(native.joined_faults(), 0, 'cue removed while synthetic RX was still active')
+            self.assertEqual(native.joined_mic_warning(), bool(fault))
             self.assertIsNone(control.browser_backend.tab)
+            if fault:
+                self.assertIn('device mic off not confirmed', page.locator('#status').inner_text())
+                retry, retry_handler = self.connect(control, True)
+                peers[1] = retry
+                with retry:
+                    self.assertEqual(native.joined_browser(retry.fileno()), 0)
+                self.join_thread(retry_handler)
+                self.assertIsNone(control._console_peer)
+                page.reload(wait_until='domcontentloaded')
+                with page.expect_response(lambda r: r.url.endswith('/api/start')) as rejected:
+                    page.get_by_role('button', name='Start', exact=True).click()
+                self.assertEqual(rejected.value.status, 503)
+                self.assertTrue(native.joined_mic_still_active())
+                self.assertEqual(native.joined_faults(), 0)
         finally:
             control.retire_console()
             self.join_thread(thread)

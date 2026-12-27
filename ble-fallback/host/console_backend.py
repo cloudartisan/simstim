@@ -53,6 +53,7 @@ class ConsoleBackend:
     def stop(self, tab):
         # Shutdown interrupts even a media body or motor request. Sending a
         # queued STOP would let an in-flight driver run to its normal deadline.
+        # True acknowledges relay revocation only, not board mic shutdown.
         with self.control._console_lock:
             if self.tab == tab and self.peer is not None:
                 self.control._drop_console_peer()

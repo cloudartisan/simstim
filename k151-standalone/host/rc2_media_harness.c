@@ -11,6 +11,7 @@
 typedef void *i2c_master_bus_handle_t;
 static void *touch;
 static bool pressed, revoke_after_camera, revoke_in_read;
+static bool mic_pending, fail_close;
 static unsigned video_reads, mic_reads, acquires, closes, restores, available;
 typedef unsigned TickType_t;
 static TickType_t tick;
@@ -18,6 +19,7 @@ static TickType_t tick;
 static TickType_t xTaskGetTickCount(void) { return tick; }
 static void vTaskDelay(TickType_t ticks) { tick += ticks; }
 bool rc2_controls_live(void) { return true; }
+void board_rc2_mic_pending(bool pending) { mic_pending = pending; }
 static int i2c_master_transmit_receive(void *dev, const uint8_t *reg, size_t tx,
                                       uint8_t *out, size_t rx, int timeout)
 {
@@ -48,8 +50,8 @@ bool motor_rc2(i2c_master_bus_handle_t bus, rc2_command_t cmd, rc2_guard_t guard
 
 bool room_mic_acquire(void) { assert(!pressed); ++acquires; return true; }
 bool room_mic_release(void) { assert(closes == acquires); ++restores; return true; }
-bool mic_open_console(bool (*allowed)(void)) { return allowed(); }
-bool mic_close(void) { ++closes; return true; }
+bool mic_open_console(bool (*allowed)(void)) { assert(mic_pending); return allowed(); }
+bool mic_close(void) { assert(mic_pending && !rc2_pcm && !rc2_pcm_used); ++closes; return !fail_close; }
 int mic_read_console(int16_t out[SAMPLES])
 {
     assert(!pressed);
@@ -91,13 +93,13 @@ int main(void)
     assert(!rc2_execute(RC2_MEDIA, &media, rc2_touch_clear, NULL));
     assert(video_reads == 3 && acquires == 1 && media && media->audio_bytes == 0);
     free(media); media = NULL;
-    rc2_audio_cleanup();
-    assert(!rc2_pcm && closes == 1 && restores == 1);
+    assert(rc2_audio_cleanup());
+    assert(!mic_pending && !rc2_pcm && closes == 1 && restores == 1);
 
     pressed = revoke_after_camera = false;
     revoke_in_read = true;
     assert(!rc2_execute(RC2_MEDIA, &media, rc2_touch_clear, NULL));
-    rc2_audio_cleanup();
+    assert(rc2_audio_cleanup());
     assert(video_reads == 3 && acquires == 2 && mic_reads == 9 && closes == 2 && restores == 2);
     assert(media && media->audio_bytes == 0);
     free(media);
@@ -107,6 +109,8 @@ int main(void)
     assert(!rc2_execute(RC2_MEDIA, &media, rc2_touch_clear, NULL));
     assert(media && !media->audio_bytes);
     free(media);
-    rc2_audio_cleanup();
-    assert(!rc2_pcm && !rc2_pcm_used && closes == 3 && restores == 3);
+    fail_close = true;
+    assert(!rc2_audio_cleanup());
+    assert(!rc2_audio_cleanup()); /* No later cleanup can clear the unknown RX state. */
+    assert(mic_pending && !rc2_pcm && !rc2_pcm_used && closes == 3 && restores == 2);
 }

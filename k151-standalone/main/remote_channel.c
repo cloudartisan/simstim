@@ -37,12 +37,13 @@ static atomic_uint pair_generation, pair_local_epoch, local_epoch;
  * Only the worker destroys TLS / closes its FD, after this handoff. */
 static atomic_uint socket_slot;
 static atomic_bool leased;
+static atomic_bool cleanup_pending, shutdown_fault;
 static atomic_uint started, renewed;
 
 /* Controls-task private: keep ownership until it has processed revocation. */
 static bool owns_cue, interrupted;
 static rc2_guard_t current_touch_clear;
-static void (*cleanup_media)(void);
+static bool (*cleanup_media)(void);
 
 static uint32_t clock_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -54,7 +55,7 @@ static bool live(uint32_t generation)
 static bool pair_live(void)
 {
     const unsigned epoch = atomic_load(&local_epoch);
-    return !(epoch & 1u) && epoch == atomic_load(&pair_local_epoch) &&
+    return !atomic_load(&shutdown_fault) && !(epoch & 1u) && epoch == atomic_load(&pair_local_epoch) &&
            live(atomic_load(&pair_generation));
 }
 
@@ -75,17 +76,24 @@ static void wipe_media(rc2_media_t *media)
     free(media);
 }
 
-static void release_cue(void)
-{
-    atomic_store(&leased, false);
-    if (cleanup_media) cleanup_media();
-    if (owns_cue) board_remote_hide();
-    owns_cue = false;
-}
-
 static void rc2_revoke(void) { atomic_store(&pair_generation, 0); }
 
-void rc2_controls_set_cleanup(void (*cleanup)(void)) { cleanup_media = cleanup; }
+static bool release_cue(void)
+{
+    atomic_store(&cleanup_pending, true);
+    atomic_store(&leased, false);
+    const bool off = !cleanup_media || cleanup_media();
+    if (!off) {
+        atomic_store(&shutdown_fault, true);
+        rc2_revoke();
+    }
+    if (owns_cue) board_remote_hide();
+    owns_cue = false;
+    atomic_store(&cleanup_pending, false);
+    return off;
+}
+
+void rc2_controls_set_cleanup(bool (*cleanup)(void)) { cleanup_media = cleanup; }
 
 void rc2_controls_fail(void)
 {
@@ -109,8 +117,8 @@ void rc2_local_begin(void)
 {
     atomic_fetch_add(&local_epoch, 1); /* Odd is busy, never nest. */
     rc2_revoke();
-    release_cue();
     shutdown_channel();
+    release_cue();
 }
 
 void rc2_local_end(void) { atomic_fetch_add(&local_epoch, 1); }
@@ -161,8 +169,7 @@ bool rc2_controls_poll(bool local_override, rc2_guard_t touch_clear,
             interrupted = false;
             if (action_live()) {
                 if (request == RC2_STOP) {
-                    release_cue();
-                    ok = pair_live();
+                    ok = release_cue() && pair_live();
                 } else if (execute) {
                     atomic_store(&renewed, clock_ms());
                     bool executed = execute(request, &media, action_live, context);
@@ -179,9 +186,9 @@ bool rc2_controls_poll(bool local_override, rc2_guard_t touch_clear,
     }
     if (!ok) {
         rc2_revoke();
-        release_cue();
         wipe_media(media);
         media = NULL;
+        release_cue();
     }
     success = ok;
     response = media;
@@ -299,7 +306,8 @@ static void run_channel(esp_tls_t *conn, uint32_t generation, const char pair[RC
 {
     int fd = -1;
     unsigned epoch = atomic_load(&local_epoch);
-    if ((epoch & 1u) || atomic_load(&slot) != FREE || atomic_load(&leased)) return;
+    if ((epoch & 1u) || atomic_load(&slot) != FREE || atomic_load(&leased) ||
+        atomic_load(&cleanup_pending) || atomic_load(&shutdown_fault)) return;
     if (esp_tls_get_conn_sockfd(conn, &fd) != ESP_OK || fd < 0) return;
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return;
@@ -340,7 +348,7 @@ static void remote_channel_task(void *arg)
         char pair[RC2_PAIR_SIZE];
         const unsigned epoch = atomic_load(&local_epoch);
         uint32_t generation = wifi_link_rc2_pair(pair);
-        if (!(epoch & 1u) && live(generation)) {
+        if (!atomic_load(&shutdown_fault) && !(epoch & 1u) && live(generation)) {
             esp_tls_t *conn = esp_tls_init();
             if (conn && esp_tls_conn_new_sync(SIMSTIM_LINK_HOST, sizeof SIMSTIM_LINK_HOST - 1,
                                              SIMSTIM_CONSOLE_PORT, &config, conn) == 1 &&

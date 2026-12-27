@@ -58,6 +58,8 @@ static void draw_text(int x,int y,const char *text,int s,int c) {
     if (!strcmp(text,"LISTENING")) cue=10;
     if (!strcmp(text,"WORKING")) cue=11;
     if (!strcmp(text,"SPEAKING")) cue=12;
+    if (!strcmp(text,"CAM MIC ACCESS")) cue=16;
+    if (!strcmp(text,"MIC MAY BE ON")) cue |= 32;
 }
 static int lcd_flush(void) {
     ++frames; if (lcd_error) { cue=0; return -1; }
@@ -89,6 +91,17 @@ int main(void) {
     proximity=0; assert(!board_room_frame(1,PHASE_SPEAK,PHASE_SPEAK,4));
     board_tick(11); assert(visible==4);
     proximity=1; board_room_end(); board_tick(12); assert(visible==0);
+    assert(board_rc2_show() && visible==16);
+    board_rc2_mic_pending(true);
+    board_tick(13); assert(visible==16 && board_remote_shown());
+    proximity=touch_ok=0;
+    board_tick(14); assert(visible==(32|4|8) && !board_remote_shown());
+    proximity=touch_ok=1;
+    board_tick(15); assert(visible==32);
+    assert(!board_rc2_show() && !board_remote_show() && !board_look_cue(false));
+    assert(!board_room_frame(0,PHASE_NONE,PHASE_LISTEN,0) && visible==32);
+    board_rc2_mic_pending(false);  /* Confirmed hardware shutdown, not just revocation. */
+    board_tick(16); assert(visible==0 && !locked);
     return 0;
 }
 '''
