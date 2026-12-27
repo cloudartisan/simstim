@@ -135,6 +135,10 @@ static void receipt_rc2(void)
     discard_request();
 }
 static bool rc2_touch_clear(void) { uint8_t n; return rd(touch, 2, &n, 1) && !n; }
+static bool rc2_mic_owned;
+static bool rc2_between_frames(void) { abort(); }
+static bool rc2_audio_drain(rc2_guard_t guard) { (void)guard; abort(); }
+static void rc2_audio_cleanup(void) { assert(!rc2_mic_owned); }
 static bool rc2_execute(rc2_command_t c, rc2_media_t **out, rc2_guard_t guard, void *bus)
 { (void)c; (void)out; (void)guard; (void)bus; abort(); }
 #endif

@@ -42,6 +42,7 @@ static atomic_uint started, renewed;
 /* Controls-task private: keep ownership until it has processed revocation. */
 static bool owns_cue, interrupted;
 static rc2_guard_t current_touch_clear;
+static void (*cleanup_media)(void);
 
 static uint32_t clock_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -65,6 +66,8 @@ static bool lease_live(void)
            now - atomic_load(&renewed) < RC2_IDLE_MS;
 }
 
+bool rc2_controls_live(void) { return lease_live(); }
+
 static void wipe_media(rc2_media_t *media)
 {
     if (!media) return;
@@ -75,11 +78,20 @@ static void wipe_media(rc2_media_t *media)
 static void release_cue(void)
 {
     atomic_store(&leased, false);
+    if (cleanup_media) cleanup_media();
     if (owns_cue) board_remote_hide();
     owns_cue = false;
 }
 
 static void rc2_revoke(void) { atomic_store(&pair_generation, 0); }
+
+void rc2_controls_set_cleanup(void (*cleanup)(void)) { cleanup_media = cleanup; }
+
+void rc2_controls_fail(void)
+{
+    rc2_revoke();
+    release_cue();
+}
 
 static void shutdown_channel(void)
 {

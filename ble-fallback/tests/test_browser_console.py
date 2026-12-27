@@ -197,7 +197,7 @@ class BrowserConsoleTest(unittest.TestCase):
 
     def test_bad_backend_media_revokes_and_is_never_delivered(self):
         self.launch()
-        for audio in (b'\x00', b'\x00' * 8194):
+        for audio in (b'\x00', b'\x00' * 25602):
             tab, _, _ = self.page()
             self.assertEqual(self.post('start', tab)[0], 204)
             self.backend.audio = audio
@@ -278,7 +278,7 @@ class BrowserConsoleTest(unittest.TestCase):
         except ImportError:
             self.skipTest('Playwright is not installed')
         self.launch()
-        self.backend.audio = b'\x00\x80\xff\x7f' + b'\0\0' * 4079
+        self.backend.audio = b'\x00\x80\xff\x7f' + b'\0\0' * 958
         with sync_playwright() as playwright:
             binary = os.environ.get('SIMSTIM_TEST_CHROMIUM', playwright.chromium.executable_path)
             if not Path(binary).is_file():

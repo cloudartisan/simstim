@@ -2,10 +2,12 @@
  * bytes over real host TLS; no Wi-Fi, USB, ESP TLS, panel or audio driver runs.
  * Like remote_controls_harness.c, compile the unmodified controls function.
  * Like remote_channel_worker_harness.c, enter the real per-connection worker. */
+#define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
 #include <setjmp.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <time.h>
 #include <zlib.h>
 #include "remote_channel.h"
 #include "remote_lease.h"
@@ -50,6 +52,9 @@ static uint32_t millis, generation, random_word;
 static bool in_controls;
 static bool browser_mode, remote_cue;
 static unsigned remote_media, remote_moves;
+static unsigned mic_opens, mic_closes, audio_block;
+static bool console_rx;
+static uint32_t next_pcm;
 static jmp_buf control_return;
 static char offer[RC2_OFFER_SIZE];
 static unsigned mutex, frames, capture_leg;
@@ -59,12 +64,25 @@ static const uint8_t clip[1], endclip[1], quiet_clip[1], quiet_end[1], fail_clip
 
 static void controls(void *bus);
 static void active_controls(void);
+static bool command_running(void);
+static uint32_t browser_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)(now.tv_sec * 1000ull + now.tv_nsec / 1000000);
+}
 static void vTaskDelay(TickType_t delay)
 {
+    if (browser_mode && in_controls && delay == 1) {
+        if (!command_running()) longjmp(control_return, 1);
+        nanosleep(&(const struct timespec){.tv_nsec=1000000}, NULL);
+        return;
+    }
     millis += delay;
     if (in_controls && delay == 40 && ++poll_tick > release_tick) longjmp(control_return, 1);
     if (browser_mode && !in_controls) {
-        if (delay == 80 || delay == 500) on_idle();
+        if (delay == 500) on_idle();
+        if (delay == 80) nanosleep(&(const struct timespec){.tv_nsec=80000000}, NULL);
         active_controls();
         return;
     }
@@ -80,8 +98,8 @@ static void vTaskDelay(TickType_t delay)
     }
 }
 static void taskYIELD(void) { vTaskDelay(1); }
-static TickType_t xTaskGetTickCount(void) { return millis; }
-static int64_t esp_timer_get_time(void) { return (int64_t)millis * 1000; }
+static TickType_t xTaskGetTickCount(void) { return browser_mode ? browser_ms() : millis; }
+static int64_t esp_timer_get_time(void) { return (int64_t)xTaskGetTickCount() * 1000; }
 static uint32_t remote_clock_ms(void) { return millis; }
 static uint32_t esp_random(void) { return ++random_word; }
 static void *heap_caps_malloc(size_t n, int flags) { (void)flags; return malloc(n); }
@@ -147,7 +165,7 @@ bool board_remote_show(void) { ++faults; return false; }
 bool board_rc2_show(void)
 { if (!browser_mode || remote_cue) { ++faults; return false; } return remote_cue = true; }
 bool board_remote_shown(void) { return remote_cue; }
-void board_remote_hide(void) { if (!remote_cue) ++faults; remote_cue = false; }
+void board_remote_hide(void) { if (!remote_cue || console_rx) ++faults; remote_cue = false; }
 bool room_touch(void) { return false; }
 bool board_room_active(enum room_phase phase) { return phase == panel; }
 bool board_room_frame(unsigned agent, enum room_phase previous, enum room_phase phase, unsigned frame)
@@ -156,8 +174,24 @@ void board_room_end(void) { panel = PHASE_NONE; capture_leg = 0; }
 bool room_mic_acquire(void) { return true; }
 bool room_mic_release(void) { return true; }
 bool mic_open(void) { frames = 0; ++capture_leg; return true; }
-bool mic_open_guarded(bool (*allowed)(void)) { return allowed() && mic_open(); }
-bool mic_close(void) { return true; }
+bool mic_open_console(bool (*allowed)(void))
+{
+    if (!allowed() || !remote_cue || console_rx) { ++faults; return false; }
+    ++mic_opens;
+    audio_block = 0;
+    next_pcm = browser_ms() + 20;
+    return console_rx = true;
+}
+int mic_read_console(int16_t samples[SAMPLES])
+{
+    if (!console_rx || !remote_cue) { ++faults; return -1; }
+    if ((int32_t)(browser_ms() - next_pcm) < 0) return 0;
+    for (unsigned i = 0; i < SAMPLES; ++i) samples[i] = INT16_MIN + audio_block;
+    ++audio_block;
+    next_pcm += 20;
+    return 1;
+}
+bool mic_close(void) { if (console_rx) ++mic_closes; console_rx = false; return true; }
 bool mic_frame(int16_t samples[SAMPLES])
 {
     /* Four voiced frames, then silence; the follow-up leg is all quiet. */
@@ -198,7 +232,7 @@ bool camera_rc2_frame(i2c_master_bus_handle_t bus, uint8_t *video, rc2_guard_t g
 }
 bool motor_rc2(i2c_master_bus_handle_t bus, rc2_command_t command, rc2_guard_t guard)
 {
-    if (bus || !browser_mode || !remote_cue || !guard() || command != RC2_HOME) {
+    if (bus || !browser_mode || !remote_cue || console_rx || !guard() || command != RC2_HOME) {
         ++faults;
         return false;
     }
@@ -209,6 +243,7 @@ bool motor_rc2(i2c_master_bus_handle_t bus, rc2_command_t command, rc2_guard_t g
 #include "wire_io.c"
 #include "room_voice.c"
 #include "remote_channel.c"
+static bool command_running(void) { return atomic_load(&slot) == RUNNING; }
 #include "rc2_hardware.inc"
 #include "tap.inc"
 /* Do not change the actual test runner stdin flags. */
@@ -256,11 +291,14 @@ unsigned joined_run(int fd, int gesture)
 unsigned joined_taps(void) { return played_tap; }
 unsigned joined_holds(void) { return played_room; }
 unsigned joined_faults(void) { return faults; }
+unsigned joined_mic_opens(void) { return mic_opens; }
+unsigned joined_mic_closes(void) { return mic_closes; }
 
 unsigned joined_browser(int fd)
 {
     browser_mode = true;
     remote_media = remote_moves = 0;
+    mic_opens = mic_closes = 0;
     char pair[RC2_PAIR_SIZE];
     uint32_t bound = wifi_link_rc2_pair(pair);
     esp_tls_t conn = {.fd = fd};

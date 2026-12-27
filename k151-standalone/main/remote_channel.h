@@ -13,7 +13,7 @@ bool rc2_start(const uint8_t key[32]);
 uint32_t wifi_link_rc2_pair(char out[RC2_PAIR_SIZE]);
 
 #define RC2_VIDEO_BYTES (160u * 120u * 2u)
-#define RC2_AUDIO_MAX 8192u
+#define RC2_AUDIO_MAX 25600u /* 800 ms of mono PCM, whole 20 ms DMA blocks */
 typedef enum {
     RC2_INVALID, RC2_IDLE, RC2_START, RC2_MEDIA, RC2_LEFT, RC2_RIGHT,
     RC2_UP, RC2_DOWN, RC2_HOME, RC2_STOP,
@@ -31,6 +31,9 @@ typedef bool (*rc2_execute_t)(rc2_command_t, rc2_media_t **, rc2_guard_t, void *
 bool rc2_controls_poll(bool local_override, rc2_guard_t touch_clear,
                        rc2_execute_t execute, void *context);
 bool rc2_controls_observe(bool local_override);
+bool rc2_controls_live(void);
+void rc2_controls_set_cleanup(void (*cleanup)(void));
+void rc2_controls_fail(void);
 void rc2_local_begin(void);
 void rc2_local_end(void);
 bool board_rc2_show(void);

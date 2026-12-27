@@ -170,45 +170,112 @@ static bool rc2_touch_clear(void)
     return i2c_master_transmit_receive(touch, &reg, 1, &sample, 1, 25) == ESP_OK && sample == 0;
 }
 
+static bool rc2_between_frames(void) { return rc2_controls_live() && rc2_touch_clear(); }
+
+/* Same controls owner for capture and teardown. DMA runs between requests;
+ * only complete, ordered blocks are drained into this bounded RAM staging area. */
+static uint8_t *rc2_pcm;
+static size_t rc2_pcm_used;
+static bool rc2_mic_owned;
+static rc2_guard_t rc2_capture_live;
+
+static bool rc2_audio_stop(void)
+{
+    bool ok = true;
+    if (rc2_mic_owned) {
+        ok = mic_close();
+        ok = room_mic_release() && ok;
+        rc2_mic_owned = false;
+    }
+    if (rc2_pcm) {
+        mbedtls_platform_zeroize(rc2_pcm, RC2_AUDIO_MAX);
+        free(rc2_pcm);
+        rc2_pcm = NULL;
+    }
+    rc2_pcm_used = 0;
+    return ok;
+}
+
+static void rc2_audio_cleanup(void) { (void)rc2_audio_stop(); }
+
+static bool rc2_audio_drain(rc2_guard_t guard)
+{
+    if (!guard()) return false;
+    int16_t samples[SAMPLES];
+    bool ok = true;
+    /* Do not silently drop old blocks or pass off dropped audio as live. */
+    for (;;) {
+        int available = mic_read_console(samples);
+        if (available == 0) break;
+        if (available != 1 || rc2_pcm_used + sizeof samples > RC2_AUDIO_MAX || !guard()) {
+            ok = false;
+            break;
+        }
+        for (unsigned i = 0; i < SAMPLES; ++i) {
+            uint16_t sample = (uint16_t)samples[i];
+            rc2_pcm[rc2_pcm_used++] = (uint8_t)sample;
+            rc2_pcm[rc2_pcm_used++] = (uint8_t)(sample >> 8);
+        }
+    }
+    mbedtls_platform_zeroize(samples, sizeof samples);
+    return ok && guard();
+}
+
+static bool rc2_camera_guard(void) { return rc2_audio_drain(rc2_capture_live); }
+
 static bool rc2_execute(rc2_command_t command, rc2_media_t **out, rc2_guard_t guard, void *bus)
 {
-    enum { MEDIA_AUDIO_FRAMES = 12 };
-    _Static_assert(MEDIA_AUDIO_FRAMES * SAMPLES * 2 <= RC2_AUDIO_MAX, "RC2 audio exceeds mailbox capacity");
-    if (command != RC2_MEDIA) return motor_rc2(bus, command, guard);
+    if (command != RC2_MEDIA) {
+        /* Motion can block for seconds. Deliberately pause the mic and start
+         * a fresh playout segment rather than queue old audio during a move. */
+        return rc2_audio_stop() && guard() && motor_rc2(bus, command, guard);
+    }
     if (!guard()) return false;
+    if (!rc2_pcm) {
+        rc2_pcm = heap_caps_malloc(RC2_AUDIO_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!rc2_pcm || !guard() || !room_mic_acquire()) return false;
+        rc2_mic_owned = true;
+        if (!mic_open_console(guard)) return false;
+    }
     rc2_media_t *media = heap_caps_malloc(sizeof *media, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!media) return false;
     *out = media;
     media->audio_bytes = 0;
-    if (!camera_rc2_frame(bus, media->video, guard) || !guard() || !room_mic_acquire()) return false;
-
-    /* Twelve 20ms chunks from MIC1, with setup, each blocking I2S read and
-     * publication covered by the same cue/lease/generation/touch guard. */
-    int16_t samples[SAMPLES];
-    bool ok = mic_open_guarded(guard);
-    for (unsigned frame = 0; ok && frame < MEDIA_AUDIO_FRAMES; ++frame) {
-        ok = guard() && mic_frame(samples) && guard();
-        if (!ok) break;
-        for (unsigned s = 0; s < SAMPLES; ++s) {
-            uint16_t sample = (uint16_t)samples[s];
-            media->audio[media->audio_bytes++] = (uint8_t)sample;
-            media->audio[media->audio_bytes++] = (uint8_t)(sample >> 8);
-        }
+    rc2_capture_live = guard;
+    bool ok = camera_rc2_frame(bus, media->video, rc2_camera_guard);
+    rc2_capture_live = NULL;
+    /* Wait at most 160 ms for a small packet on an unusually fast first frame. */
+    TickType_t start = xTaskGetTickCount();
+    while (ok && (ok = rc2_audio_drain(guard)) && rc2_pcm_used < 3 * SAMPLES * 2) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(160)) return false;
+        vTaskDelay(1);
     }
-    mbedtls_platform_zeroize(samples, sizeof samples);
-    bool closed = mic_close();
-    bool restored = room_mic_release();
-    return ok && closed && restored && guard();
+    if (!ok) return false;
+    memcpy(media->audio, rc2_pcm, rc2_pcm_used);
+    media->audio_bytes = rc2_pcm_used;
+    mbedtls_platform_zeroize(rc2_pcm, rc2_pcm_used);
+    rc2_pcm_used = 0;
+    return guard();
 }
 #endif
 
-static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
+static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);
+#if SIMSTIM_CONSOLE_PORT
+ rc2_controls_set_cleanup(rc2_audio_cleanup);
+#endif
+ for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
  bool touch_valid=rd(touch,2,&touches,1)&&touches<=1;
  if(touch_valid){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
  bool local_override=!touch_valid||touches!=0||trigger||voice_trigger;
  if(remote_wire_poll(local_override,remote_clock_ms()))consuming_override=true;
 #if SIMSTIM_CONSOLE_PORT
  if(rc2_controls_observe(local_override))consuming_override=true;
+ if(rc2_mic_owned && !rc2_audio_drain(rc2_between_frames)) {
+    /* Grab a fresh sample only for teardown. Never clear an override using
+     * the now-stale released sample from the top of this iteration. */
+    if (rc2_controls_observe(!rc2_touch_clear())) { consuming_override=true; touch_valid=false; }
+    rc2_controls_fail();
+ }
 #endif
  /* The press that dismisses the remote cue cannot double as a local tap
     or hold. Keep consuming through a confirmed release, not just revocation. */
@@ -267,6 +334,7 @@ static void controls(void*bus){bool armed=false,down=false,overflow=false,consum
 #if SIMSTIM_CONSOLE_PORT
  if(!active && rc2_controls_poll(local_override||consuming_override, rc2_touch_clear, rc2_execute, bus))
     consuming_override=true;
+ if(rc2_mic_owned) { vTaskDelay(1); continue; }
 #endif
  vTaskDelay(pdMS_TO_TICKS(40));}}
 static bool speaker_tx_init(void){

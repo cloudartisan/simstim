@@ -64,7 +64,8 @@ def compile_firmware(build):
     lib.joined_run.restype = C.c_uint
     lib.joined_browser.argtypes = (C.c_int,)
     lib.joined_browser.restype = C.c_uint
-    for name in ('joined_taps', 'joined_holds', 'joined_faults', 'joined_moves'):
+    for name in ('joined_taps', 'joined_holds', 'joined_faults', 'joined_moves',
+                 'joined_mic_opens', 'joined_mic_closes'):
         func = getattr(lib, name)
         func.argtypes = ()
         func.restype = C.c_uint
@@ -188,11 +189,22 @@ class JoinedFirmwareRC2(unittest.TestCase):
         page = browser.new_page()
         page.set_default_timeout(6000)
         page.on('pageerror', lambda exc: faults.append(str(exc)))
+        # The device boundary emits by wall clock; measure actual contiguous
+        # samples across its packets. For rescheduling fidelity, use a
+        # controlled browser playout clock so CI load is not network jitter.
         page.add_init_script('''
-          window.pcmProof = null;
+          window.pcmProof = [];
+          let elapsed = 0;
+          Object.defineProperty(AudioContext.prototype, 'currentTime', {
+            get() { return elapsed + (pcmProof.length % 2 ? 0.012 : 0); }
+          });
           const start = AudioBufferSourceNode.prototype.start;
           AudioBufferSourceNode.prototype.start = function (...args) {
-            pcmProof = [this.buffer.sampleRate, this.buffer.numberOfChannels, this.buffer.getChannelData(0)[0]];
+            const pcm = this.buffer.getChannelData(0);
+            pcmProof.push({rate: this.buffer.sampleRate, channels: this.buffer.numberOfChannels,
+                           first: pcm[0] * 32768, last: pcm[pcm.length - 1] * 32768,
+                           when: args[0], duration: this.buffer.duration});
+            elapsed += this.buffer.duration;
             return start.apply(this, args);
           };
         ''')
@@ -225,17 +237,35 @@ class JoinedFirmwareRC2(unittest.TestCase):
             pixel = "Array.from(document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data)"
             self.assertEqual(page.evaluate(pixel), [0, 0, 0, 0])
             self.assertIsNone(control.browser_backend.tab)
+            self.assertEqual(native.joined_mic_opens(), 0)
             page.get_by_role('button', name='Start', exact=True).click()
             for _ in range(60):
-                if page.evaluate('pcmProof !== null'):
+                if page.evaluate('pcmProof.length >= 6'):
                     break
                 page.wait_for_timeout(50)
             self.assertEqual(faults, [])
-            self.assertEqual(page.evaluate('pcmProof'), [16000, 1, -1])
+            packets = page.evaluate('pcmProof.slice(0, 6)')
+            self.assertEqual(len(packets), 6, page.locator('#status').inner_text())
+            self.assertEqual(packets[0]['first'], -32768)
+            for i, packet in enumerate(packets):
+                self.assertEqual((packet['rate'], packet['channels']), (16000, 1))
+                self.assertAlmostEqual(packet['duration'], (packet['last'] - packet['first'] + 1) * .020)
+                if i:
+                    self.assertEqual(packet['first'], packets[i-1]['last'] + 1, 'captured PCM gap')
+                    self.assertAlmostEqual(packet['when'], packets[i-1]['when'] + packets[i-1]['duration'],
+                                           places=6, msg='scheduled playout gap')
+            self.assertEqual(native.joined_mic_opens(), 1)
+            self.assertEqual(native.joined_mic_closes(), 0)
             self.assertEqual(page.evaluate(pixel), [255, 0, 0, 255])
             with page.expect_response(lambda r: r.url.endswith('/api/move/home')) as move:
                 page.get_by_role('button', name='Home', exact=True).click()
             self.assertEqual(move.value.status, 204)
+            restarted = 'pcmProof.slice(1).some(p => p.first === -32768)'
+            for _ in range(60):
+                if page.evaluate(restarted):
+                    break
+                page.wait_for_timeout(50)
+            self.assertTrue(page.evaluate(restarted), page.locator('#status').inner_text())
             with page.expect_response(lambda r: r.url.endswith('/api/stop')) as stop:
                 page.get_by_role('button', name='Stop', exact=True).click()
             self.assertEqual(stop.value.status, 204)
@@ -244,6 +274,8 @@ class JoinedFirmwareRC2(unittest.TestCase):
             self.join_thread(thread)
             self.assertGreater(board_finished[0], 0)
             self.assertEqual(native.joined_moves(), 1)
+            self.assertEqual(native.joined_mic_opens(), 2)
+            self.assertEqual(native.joined_mic_closes(), 2)
             self.assertEqual(native.joined_faults(), 0)
             self.assertIsNone(control.browser_backend.tab)
         finally:
@@ -283,9 +315,9 @@ class JoinedFirmwareRC2(unittest.TestCase):
                                b'RC2 START\n', b'RC2 OK\n'), True)
         self.assertFalse(control.browser_backend.start('second'))
         self.assertFalse(control.browser_backend.move('second', 'left'))
-        video, audio = b'\xf8\x00' * 19200, b'\x68\x01' * 1280
+        video, audio = b'\xf8\x00' * 19200, b'\x68\x01' * 12800
         self.assertEqual(exchange(lambda: control.browser_backend.media('first'), b'RC2 MEDIA\n',
-                                  b'RC2 DATA 38400 2560\n' + video + audio), (video, audio))
+                                  b'RC2 DATA 38400 25600\n' + video + audio), (video, audio))
         self.assertIs(exchange(lambda: control.browser_backend.move('first', 'left'),
                                b'RC2 LEFT\n', b'RC2 OK\n'), True)
         result = []

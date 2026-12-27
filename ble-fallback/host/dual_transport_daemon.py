@@ -294,8 +294,8 @@ def _console_exchange(stream, request):
             if line != b'RC2 OK\n':
                 raise service.WirelessError('invalid RC2 receipt')
             return True
-        match = re.fullmatch(rb'RC2 DATA 38400 ([1-9][0-9]{0,3})\n', line)
-        if match is None or not 2 <= (audio := int(match[1])) <= 8192 or audio % 2:
+        match = re.fullmatch(rb'RC2 DATA 38400 ([1-9][0-9]{0,4})\n', line)
+        if match is None or not 2 <= (audio := int(match[1])) <= 25600 or audio % 2:
             raise service.WirelessError('invalid RC2 media header')
         remaining = request.deadline - time.monotonic()
         if remaining <= 0:

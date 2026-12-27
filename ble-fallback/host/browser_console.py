@@ -24,7 +24,7 @@ _MAX_TABS = 64
 _SENDER_IDLE = 5.0  # mirrors the firmware lease; backend independently owns expiry
 _SENDER_MAX = 120.0
 _FRAME_BYTES = 160 * 120 * 2
-_MAX_PCM_BYTES = 8192  # RC2_AUDIO_MAX in firmware
+_MAX_PCM_BYTES = 25600  # RC2_AUDIO_MAX in firmware
 _MOVES = frozenset({'up', 'down', 'left', 'right', 'home'})
 _REQUEST = re.compile(rb'([A-Z]{1,16}) (/[^\x00-\x20\x7f-\xff]*) HTTP/1\.1')
 _FIELD = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x20-\x7e]*)")
@@ -55,7 +55,7 @@ _SCRIPT = '''
 (() => {
   'use strict';
   const size = 160 * 120 * 2;
-  const maxPCM = 8192, rate = 16000, deadline = 7000;
+  const maxPCM = 25600, rate = 16000, deadline = 7000, prebuffer = 0.4;
   const start = document.querySelector('#start');
   const stop = document.querySelector('#stop');
   const status = document.querySelector('#status');
@@ -79,6 +79,13 @@ _SCRIPT = '''
     source.buffer.getChannelData(0).fill(0);
     run.sources.delete(source);
   }
+  function clearAudio(run) {
+    run.sources.forEach(source => {
+      source.stop();
+      clearSource(run, source);
+    });
+    run.audioEnd = 0;
+  }
   function finish(message) {
     const run = current;
     current = null; // fence queued continuations before clearing media
@@ -88,10 +95,7 @@ _SCRIPT = '''
       clearTimeout(run.poll);
       clearTimeout(run.openTimer);
       run.request?.abort();
-      run.sources.forEach(source => {
-        source.stop();
-        clearSource(run, source);
-      });
+      clearAudio(run);
       run.audio?.close().catch(() => {});
     }
     ctx?.clearRect(0, 0, 160, 120);
@@ -138,7 +142,11 @@ _SCRIPT = '''
     ctx.putImageData(image, 0, 0);
     image.data.fill(0);
     const count = (data.byteLength - size) / 2;
-    if (count && run.sources.size < 3) {
+    if (count) {
+      const now = run.audio.currentTime;
+      const when = run.audioEnd >= now && run.audioEnd > 0 ? run.audioEnd : now + prebuffer;
+      if (when + count / rate - now > 1.25 || run.sources.size >= 24)
+        throw new Error('live audio queue exceeded');
       const node = run.audio.createBufferSource();
       const buffer = run.audio.createBuffer(1, count, rate);
       const samples = buffer.getChannelData(0);
@@ -146,7 +154,6 @@ _SCRIPT = '''
       node.buffer = buffer;
       node.connect(run.audio.destination);
       node.onended = () => clearSource(run, node);
-      const when = Math.max(run.audio.currentTime, run.audioEnd);
       node.start(when);
       run.sources.add(node);
       run.audioEnd = when + buffer.duration;
@@ -157,18 +164,23 @@ _SCRIPT = '''
     try {
       const direction = run.move;
       run.move = null;
-      if (direction) await request(run, 'move/' + direction);
+      if (direction) {
+        clearAudio(run);
+        status.textContent = 'Moving — audio paused';
+        await request(run, 'move/' + direction);
+      }
       if (!currentRun(run)) return;
       const packet = await request(run, 'media');
       try {
         if (!currentRun(run)) return;
         present(run, packet);
+        status.textContent = 'Live';
       } finally {
         new Uint8Array(packet).fill(0);
       }
-      // One network operation at a time; bound audio lookahead.
-      const delay = Math.max(40, (run.audioEnd - run.audio.currentTime) * 1000 - 75);
-      run.poll = setTimeout(() => pump(run), delay);
+      // Capture is running while the reply is in flight: request promptly
+      // instead of waiting for each audio buffer to finish playing.
+      run.poll = setTimeout(() => pump(run), 20);
     } catch (_) {
       if (current === run) finish('Connection or media failed');
     }
