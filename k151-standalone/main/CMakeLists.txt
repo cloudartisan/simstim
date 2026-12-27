@@ -23,3 +23,6 @@ idf_component_register(
         log
 )
 target_include_directories(${COMPONENT_LIB} PRIVATE "${SIMSTIM_GENERATED_INCLUDE_DIR}")
+if(SIMSTIM_CONSOLE_PORT)
+    target_sources(${COMPONENT_LIB} PRIVATE "remote_channel.c")
+endif()

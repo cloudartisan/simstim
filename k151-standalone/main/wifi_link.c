@@ -31,6 +31,13 @@
 #define WIFI_CONNECTED_BIT  BIT0
 #define WIFI_DISCONNECTED_BIT BIT1
 
+#if defined(SIMSTIM_CONSOLE_PORT) && SIMSTIM_CONSOLE_PORT != 0
+#include "remote_channel.h"
+#include "esp_random.h"
+static char rc2_preface[RC2_OFFER_SIZE];
+static bool rc2_running;
+#endif
+
 /* Single producer/consumer byte rings. The generation is changed and both
  * rings are reset atomically, so no queued bytes can cross a TLS reconnect. */
 typedef struct {
@@ -315,6 +322,20 @@ static void network_task(void *arg)
             close_tls();
             continue;
         }
+#if defined(SIMSTIM_CONSOLE_PORT) && SIMSTIM_CONSOLE_PORT != 0
+        if (!rc2_running) rc2_running = rc2_start(psk);
+        if (rc2_running) {
+            /* At this point both rings are empty and the generation is not
+             * visible to any producer. Put the preface ahead of the banner. */
+            uint8_t nonce[16];
+            esp_fill_random(nonce, sizeof nonce);
+            taskENTER_CRITICAL(&state_lock);
+            rc2_offer(rc2_preface, nonce);
+            (void)stream_put(&tx_stream, (const uint8_t *)rc2_preface, sizeof rc2_preface);
+            taskEXIT_CRITICAL(&state_lock);
+            mbedtls_platform_zeroize(nonce, sizeof nonce);
+        }
+#endif
         set_session(generation, true, true);
         backoff_ms = 1000;
 
@@ -460,6 +481,17 @@ uint32_t wifi_link_authenticated_wifi(void)
     taskEXIT_CRITICAL(&state_lock);
     return generation;
 }
+
+#if defined(SIMSTIM_CONSOLE_PORT) && SIMSTIM_CONSOLE_PORT != 0
+uint32_t wifi_link_rc2_pair(char out[RC2_PAIR_SIZE])
+{
+    taskENTER_CRITICAL(&state_lock);
+    uint32_t generation = session_is_live && session_is_wifi ? current_generation : 0;
+    if (generation) rc2_pair(out, rc2_preface);
+    taskEXIT_CRITICAL(&state_lock);
+    return generation;
+}
+#endif
 
 int wifi_link_read(uint32_t session, void *buf, size_t len)
 {

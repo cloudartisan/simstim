@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
+import re
 import signal
 import socket
 import threading
@@ -29,6 +31,14 @@ WIFI_PORT = service.PORT
 ADAPTER = "/org/bluez/hci0"
 
 
+def abort_socket(raw):
+    """Wake a TCP/TLS owner without changing its Python SSL wrapper."""
+    try:
+        raw.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class SharedControl(service.Control):
     """Existing operator protocol plus bounded local transport diagnostics."""
     def __init__(self, *args, **kwargs):
@@ -41,6 +51,10 @@ class SharedControl(service.Control):
         self.wifi_accept_event = threading.Event()
         self.wifi_accept_event.set()
         self._wifi_resume_timer = None
+        self.console_enabled = False
+        self._console_lock = threading.Lock()
+        self._console_offer = None
+        self._console_peer = None
         self.diagnostics = {"ble_mtu": 23, "ble_fragment_limit": bluez_gatt.payload_limit_for_mtu(23),
                             "ble_last_error": None, "reconnect_backoff_s": 1}
 
@@ -59,8 +73,35 @@ class SharedControl(service.Control):
             self._owner = getattr(self._transport_local, "name", "wifi")
             super().session(stream)
         finally:
+            self.retire_console()
             self._owner = None
             self._owner_lock.release()
+
+    def _consume_startup_preface(self, stream, raw):
+        if not raw.startswith(b'RC2 OFFER'):
+            return False
+        if self.console_enabled and getattr(self._transport_local, 'name', None) == 'wifi':
+            match = re.fullmatch(rb'RC2 OFFER ([0-9a-f]{32})\n', raw)
+            with self._console_lock:
+                if match is None or self._console_offer is not None:
+                    self._console_offer = False  # Bad optional preface disables only RC2.
+                else:
+                    self._console_offer = (self.generation, stream, match[1])
+        return True
+
+    def retire_console(self):
+        with self._console_lock:
+            self._console_offer = None
+            peer, self._console_peer = self._console_peer, None
+            if peer is not None:
+                abort_socket(peer)
+
+    def console_live(self, offer):
+        return (bool(offer) and self.console_enabled and self.wifi_accept_enabled
+                and self.connected and self._owner == 'wifi'
+                and self.expected is not None and self.device_id == self.expected
+                and offer[0] == self.generation and offer[1] is self.current
+                and offer[1].sock.fileno() >= 0)
 
     def status(self):
         result = super().status()
@@ -88,6 +129,7 @@ class SharedControl(service.Control):
                 raise service.WirelessError("wifi-suspend duration must be 0.1..3600 seconds")
             self.wifi_accept_enabled = False
             self.wifi_accept_event.clear()
+            self.retire_console()
             timer = self._wifi_resume_timer
             if timer is not None:
                 timer.cancel()
@@ -119,10 +161,10 @@ class SharedControl(service.Control):
         return super()._submit(command, timeout)
 
 
-def make_wifi_listener():
+def make_wifi_listener(port=None):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((WIFI_BIND, WIFI_PORT))
+    listener.bind((WIFI_BIND, WIFI_PORT if port is None else port))
     listener.listen(4)
     listener.settimeout(.25)
     return listener
@@ -160,8 +202,92 @@ def wifi_session(control, tls, peer):
             pass
 
 
+def console_session(control, tls, peer):
+    """One PSK-authenticated secondary stream. It cannot use the primary queue."""
+    with peer, peer.dup() as cancel:
+        _console_session(control, tls, peer, cancel)
+
+
+def _console_session(control, tls, peer, cancel):
+    stream = None
+    try:
+        stream = tls.wrap(peer)
+        stream.write_stall_timeout = 1
+        match = re.fullmatch(rb'RC2 PAIR ([0-9a-f]{32})\n', stream.readline(limit=48, timeout=2))
+        with control._console_lock:
+            offer = control._console_offer
+            if (match is None or control._console_peer is not None or not control.console_live(offer)
+                    or not hmac.compare_digest(match[1], offer[2])):
+                return
+            control._console_peer = cancel
+        stream.write(b'RC2 PAIRED\n')
+        while stream.readline(limit=16, timeout=3) == b'RC2 POLL\n':
+            with control._console_lock:
+                if control._console_peer is not cancel or not control.console_live(offer):
+                    return
+            stream.write(b'RC2 IDLE\n')
+    except (OSError, ValueError, service.WirelessError):
+        pass
+    finally:
+        if stream is not None:
+            with control._console_lock:
+                if control._console_peer is cancel:
+                    control._console_peer = None
+        (stream or peer).close()
+
+
+class ConsoleListener:
+    """One accept/handshake worker; own accepted sockets until teardown."""
+    def __init__(self, control, tls, port):
+        self.control = control
+        self.tls = tls
+        self.listener = make_wifi_listener(port)
+        self.address = self.listener.getsockname()
+        self.stopping = threading.Event()
+        self.accepted = threading.Event()
+        self.lock = threading.Lock()
+        self.peer = None
+        self.thread = threading.Thread(target=self._run, daemon=True, name='simstim-console')
+        self.thread.start()
+
+    def _run(self):
+        while not self.stopping.is_set():
+            try:
+                peer, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with peer:
+                try:
+                    with peer.dup() as cancel:
+                        with self.lock:
+                            if self.stopping.is_set():
+                                return
+                            self.peer = cancel
+                            self.accepted.set()
+                        try:
+                            _console_session(self.control, self.tls, peer, cancel)
+                        finally:
+                            with self.lock:
+                                self.peer = None
+                                self.accepted.clear()
+                except OSError:
+                    continue
+
+    def stop(self):
+        self.stopping.set()
+        self.listener.close()
+        with self.lock:
+            if self.peer is not None:
+                abort_socket(self.peer)
+        self.thread.join(2)
+        if self.thread.is_alive():
+            raise RuntimeError('RC2 listener did not stop')
+
+
 async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path: Path | None,
-                wifi_enabled=True):
+                wifi_enabled=True, console_port=None):
     elf_path = service.release_elf_path()
     expected = os.environ.get("SIMSTIM_ELF_SHA256", "") or None
     key = service.load_key(key_path)
@@ -171,6 +297,13 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
         if not expected:
             raise service.WirelessError('room voice requires an exact configured ELF pin')
         expected = look_room.verify_board_elf(elf_path, expected)
+    if console_port is not None:
+        if not wifi_enabled or not 1 <= console_port <= 65535 or console_port == WIFI_PORT:
+            raise service.WirelessError('console requires Wi-Fi and a distinct TCP port')
+        if not expected:
+            raise service.WirelessError('console requires an exact configured ELF pin')
+        expected = look_room.verify_board_elf(elf_path, expected)
+        control.console_enabled = True
     # Match the incumbent media warm-up when room voice is enabled.
     if control.room is not None:
         control.voice = control.room.recognise.__self__.wintermute
@@ -200,8 +333,12 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
     ad_registered = False
     app_registered = False
     disconnect_handler = None
+    console_listener = None
     ad_path = "/org/portable/device_gateway/advertisement0"
     try:
+        if console_port is not None:
+            console_tls = service.OpenSSLPSK(key, service.IDENTITY + '-rc2')
+            console_listener = ConsoleListener(control, console_tls, console_port)
         objects, owner, up_q, down_q, notify_worker = bluez_gatt.create_application(control=control, tls=tls)
         control._ble_owner = owner
         disconnect_handler = await bluez_gatt.install_disconnect_watcher(bus, owner, owner.bridge)
@@ -228,6 +365,10 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
             notifier.cancel()
             await asyncio.gather(notifier, return_exceptions=True)
     finally:
+        if console_listener is not None:
+            control.console_enabled = False
+            control.retire_console()
+            console_listener.stop()
         bluez_gatt.remove_disconnect_watcher(bus, disconnect_handler)
         if app_registered:
             await bluez_gatt.unregister_application(bus, adapter, objects)
@@ -250,9 +391,11 @@ def main():
     parser.add_argument("--operator-socket", type=Path, default=service.OPSOCK)
     parser.add_argument("--state", type=Path)
     parser.add_argument("--no-wifi-listener", action="store_true")
+    parser.add_argument("--console-port", type=int, help="opt into the idle-only RC2 device link")
     args = parser.parse_args()
     asyncio.run(serve(args.adapter, key_path=args.key, operator_path=args.operator_socket,
-                      state_path=args.state, wifi_enabled=not args.no_wifi_listener))
+                      state_path=args.state, wifi_enabled=not args.no_wifi_listener,
+                      console_port=args.console_port))
 
 if __name__ == "__main__":
     main()

@@ -218,8 +218,11 @@ class Control:
         try:
             deadline=time.monotonic()+15
             while time.monotonic()<deadline:
-                try:line=stream.readline(timeout=.5).decode("ascii").strip()
+                try:raw=stream.readline(timeout=.5)
                 except TimeoutError:continue
+                if self._consume_startup_preface(stream, raw):
+                    continue
+                line=raw.decode("ascii").strip()
                 m=BANNER.fullmatch(line)
                 if m:
                     expected=getattr(self,"expected",None)
@@ -258,6 +261,10 @@ class Control:
         finally:
             if getattr(self, 'room', None): self.room.reset()
             self.connected=False; self.peer="none"; self.current=None
+    def _consume_startup_preface(self, stream, raw):
+        """Optional transport preface, never called during a framed turn."""
+        return False
+
     def execute(self,s,command):
         active=getattr(self,"_active_item",None)
         def ensure_active():

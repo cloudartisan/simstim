@@ -40,6 +40,7 @@ def render_config(values):
         "LINK_HOST", "LINK_PORT", "LINK_IDENTITY", "DEVICE_HOSTNAME", "BLE_PEER_ADDRESS"
     ):
         template = template.replace(f"@SIMSTIM_{name}@", '"test"' if name != "LINK_PORT" else "1")
+    template = template.replace("@SIMSTIM_CONSOLE_PORT@", "0")
     if "@" in template:
         raise AssertionError("unexpanded placeholder in generated public config")
     return template
