@@ -203,6 +203,18 @@ class ConsoleChannelTest(unittest.TestCase):
                 self.threads[first_thread].join(2)
                 self.assertFalse(self.threads[first_thread].is_alive())
 
+    def test_denied_local_hold_also_retires_console(self):
+        with self.primary() as primary, self.secondary() as peer:
+            legacy, rc = service.TLSStream(primary), service.TLSStream(peer)
+            self.assertEqual(rc.readline(timeout=.75), b'RC2 PAIRED\n')
+            self.send(primary, b'ROOM_BEGIN 00000001\n')
+            self.assertEqual(legacy.readline(timeout=.75), b'ROOM_DENY 00000001\n')
+            self.assert_retired(peer)
+            self.threads[1].join(1)
+            self.assertFalse(self.threads[1].is_alive())
+            with self.secondary() as fresh:
+                self.assertEqual(service.TLSStream(fresh).readline(timeout=.75), b'RC2 PAIRED\n')
+
     def test_secondary_first_disconnect_allows_polling_again(self):
         with self.primary():
             with self.secondary() as peer, peer.makefile('rb') as reader:

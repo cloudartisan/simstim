@@ -177,10 +177,10 @@ class Control:
         if begin:
             room = getattr(self, 'room', None)
             ident = begin[1]
-            if room is None or not self.connected or self.expected != self.device_id:
-                stream.write(f'ROOM_DENY {ident}\n'.encode())
-                return None
             with self._primary_transaction():
+                if room is None or not self.connected or self.expected != self.device_id:
+                    stream.write(f'ROOM_DENY {ident}\n'.encode())
+                    return None
                 try:
                     room.exchange(stream, ident, getattr(self, '_owner', ''), busy=bool(getattr(self,'_active_item',None)))
                 except Exception:
