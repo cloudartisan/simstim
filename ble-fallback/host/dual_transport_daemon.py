@@ -11,10 +11,12 @@ import hmac
 import json
 import os
 import re
+import select
 import signal
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -55,6 +57,7 @@ class SharedControl(service.Control):
         self._console_lock = threading.Lock()
         self._console_offer = None
         self._console_peer = None
+        self._primary_busy = 0
         self.diagnostics = {"ble_mtu": 23, "ble_fragment_limit": bluez_gatt.payload_limit_for_mtu(23),
                             "ble_last_error": None, "reconnect_backoff_s": 1}
 
@@ -92,16 +95,45 @@ class SharedControl(service.Control):
     def retire_console(self):
         with self._console_lock:
             self._console_offer = None
-            peer, self._console_peer = self._console_peer, None
-            if peer is not None:
-                abort_socket(peer)
+            self._drop_console_peer()
+
+    def _drop_console_peer(self):
+        peer, self._console_peer = self._console_peer, None
+        if peer is not None:
+            abort_socket(peer)
+
+    @contextmanager
+    def _primary_transaction(self):
+        if not self.console_enabled or self._owner != 'wifi':
+            yield
+            return
+        # While the primary owner handles framed/local work it cannot reliably
+        # observe TLS EOF. Retire, don't pause, any console lease before that
+        # work begins; never peek/read from the owner's TLS stream.
+        with self._console_lock:
+            self._primary_busy += 1
+            self._drop_console_peer()
+        try:
+            yield
+        finally:
+            with self._console_lock:
+                self._primary_busy -= 1
 
     def console_live(self, offer):
-        return (bool(offer) and self.console_enabled and self.wifi_accept_enabled
+        if not (offer and self.console_enabled and self.wifi_accept_enabled and not self._primary_busy
                 and self.connected and self._owner == 'wifi'
                 and self.expected is not None and self.device_id == self.expected
-                and offer[0] == self.generation and offer[1] is self.current
-                and offer[1].sock.fileno() >= 0)
+                and offer[0] == self.generation and offer[1] is self.current):
+            return False
+        # Reject a known TCP FIN/reset even before the primary TLS owner wakes.
+        # A successful poll here is not proof of liveness; only the owner may
+        # process TLS records, and no console action is supported by RC2.
+        fd = offer[1].sock.fileno()
+        if fd < 0:
+            return False
+        poll = select.poll()
+        poll.register(fd, select.POLLRDHUP)
+        return not poll.poll(0)
 
     def status(self):
         result = super().status()

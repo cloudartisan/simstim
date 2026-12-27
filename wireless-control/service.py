@@ -7,6 +7,7 @@ persistence, raw sensor history, or ambient automation is implemented here.
 from __future__ import annotations
 import ctypes as C
 import fcntl, hashlib, json, os, queue, re, select, socket, stat, struct, sys, threading, time, zlib
+from contextlib import nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,18 +180,20 @@ class Control:
             if room is None or not self.connected or self.expected != self.device_id:
                 stream.write(f'ROOM_DENY {ident}\n'.encode())
                 return None
-            try:
-                room.exchange(stream, ident, getattr(self, '_owner', ''), busy=bool(getattr(self,'_active_item',None)))
-            except Exception:
-                room.reset()
-                # An interrupted binary transaction is not safe to resynchronise.
-                stream.close()
-                raise WirelessError('room exchange closed') from None
+            with self._primary_transaction():
+                try:
+                    room.exchange(stream, ident, getattr(self, '_owner', ''), busy=bool(getattr(self,'_active_item',None)))
+                except Exception:
+                    room.reset()
+                    # An interrupted binary transaction is not safe to resynchronise.
+                    stream.close()
+                    raise WirelessError('room exchange closed') from None
             return None
         if line.startswith("TAP_FETCH "):
             if not re.fullmatch(r"TAP_FETCH [0-9a-f]{8}",line): raise WirelessError("malformed TAP_FETCH")
             engine=getattr(self,"voice",None)
-            outcome=tap_refresh.serve_fetch(stream,line,self.state_path,engine)
+            with self._primary_transaction():
+                outcome=tap_refresh.serve_fetch(stream,line,self.state_path,engine)
             return "TAP_DONE "+outcome
         m=BANNER.fullmatch(line)
         if m:
@@ -249,7 +252,8 @@ class Control:
                     if isinstance(stream,TLSStream):
                         stream.command_deadline=item["deadline"]
                         stream.write_stall_timeout=30 if getattr(self,"_owner",None)=="ble" and item["command"] in OPERATION_TIMEOUTS else 8
-                    item["result"]=self.execute(stream,item["command"])
+                    with self._primary_transaction():
+                        item["result"]=self.execute(stream,item["command"])
                 except Exception as e:item["result"]=WirelessError(str(e))
                 finally:
                     if isinstance(stream,TLSStream):
@@ -264,6 +268,10 @@ class Control:
     def _consume_startup_preface(self, stream, raw):
         """Optional transport preface, never called during a framed turn."""
         return False
+
+    def _primary_transaction(self):
+        """Transport hook around long or framed work on the stream owner."""
+        return nullcontext()
 
     def execute(self,s,command):
         active=getattr(self,"_active_item",None)

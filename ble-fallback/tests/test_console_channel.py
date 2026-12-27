@@ -1,4 +1,5 @@
 """Loopback-only integration of the real dual daemon connection handlers."""
+import select
 import socket
 import ssl
 import struct
@@ -102,6 +103,15 @@ class ConsoleChannelTest(unittest.TestCase):
             self.assertEqual(read(1), b'')
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except ssl.SSLError as exc:
+            self.assertEqual(exc.reason, 'UNEXPECTED_EOF_WHILE_READING')
+
+    def assert_retired(self, peer):
+        # Check the kernel close directly. Keep SSL reads for the primary on
+        # this thread; an abrupt secondary EOF can leave OpenSSL error state.
+        poll = select.poll()
+        poll.register(peer, select.POLLRDHUP)
+        self.assertTrue(poll.poll(750), 'secondary stayed open past 750 ms')
 
     def primary(self, nonce=OFFER, pin=PIN, transport='wifi', accepted=True):
         peer = self.connect(True, transport=transport)
@@ -140,6 +150,58 @@ class ConsoleChannelTest(unittest.TestCase):
         self.threads[0].join(3)
         with self.primary(b'0' * 32), self.secondary() as peer:
             self.assert_disconnected(peer.recv)
+
+    def test_blocked_local_turn_retires_console_even_if_primary_stays_open(self):
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                entered, release = threading.Event(), threading.Event()
+                pcm = b'\x01\x00' * 160
+
+                def answer(*_):
+                    entered.set()
+                    if not release.wait(3):
+                        raise RuntimeError('test did not release local turn')
+                    return 'synthetic answer'
+
+                self.control.room = service.room_voice.Room(lambda _: 'synthetic question', answer, lambda *_: pcm)
+                first_thread = len(self.threads)
+                try:
+                    with self.primary() as primary, self.secondary() as peer, peer.makefile('rb') as reader:
+                        legacy = service.TLSStream(primary)
+                        self.assertEqual(reader.readline(32), b'RC2 PAIRED\n')
+                        self.send(primary, b'ROOM_BEGIN 00000001\n')
+                        self.assertEqual(legacy.readline(timeout=2), b'ROOM_GRANT 00000001\n')
+                        self.send(primary, f'ROOM_PCM 00000001 {len(pcm)} {zlib.crc32(pcm):08x}\n'.encode() + pcm)
+                        self.assertEqual(legacy.readline(timeout=2), b'ROOM_WORK 00000001 wintermute\n')
+                        self.assertTrue(entered.wait(1))
+                        if disconnect:
+                            primary.close()
+                        self.assert_retired(peer)
+                        self.threads[first_thread + 1].join(1)
+                        self.assertFalse(self.threads[first_thread + 1].is_alive())
+                        with self.secondary() as retry:
+                            self.assert_retired(retry)
+                        release.set()
+                        if not disconnect:
+                            self.assertEqual(legacy.readline(timeout=2), b'ROOM_SAY 00000001 wintermute\n')
+                            self.send(primary, b'ROOM_READY 00000001\n')
+                            header = struct.pack('<II', len(pcm), zlib.crc32(pcm))
+                            self.assertEqual(legacy.read_exact(8 + len(pcm), 2), header + pcm)
+                            self.send(primary, b'ROOM_PLAYED 00000001\n')
+                            self.send(primary, b'TAP_EVENT 7 1000\n')
+                            until = time.monotonic() + 1
+                            while self.control.last_event is None and time.monotonic() < until:
+                                time.sleep(.005)
+                            self.assertIsNotNone(self.control.last_event)
+                            with self.secondary() as fresh:
+                                rc = service.TLSStream(fresh)
+                                self.assertEqual(rc.readline(timeout=.75), b'RC2 PAIRED\n')
+                                self.send(fresh, b'RC2 POLL\n')
+                                self.assertEqual(rc.readline(timeout=.75), b'RC2 IDLE\n')
+                finally:
+                    release.set()
+                self.threads[first_thread].join(2)
+                self.assertFalse(self.threads[first_thread].is_alive())
 
     def test_secondary_first_disconnect_allows_polling_again(self):
         with self.primary():
@@ -212,38 +274,56 @@ class ConsoleChannelTest(unittest.TestCase):
             return 'synthetic answer'
 
         self.control.room = service.room_voice.Room(recognise, answer, lambda *_: pcm)
-        with self.primary() as primary, self.secondary() as peer, peer.makefile('rb') as rc:
+        with self.primary() as primary:
             legacy = service.TLSStream(primary)
-            self.assertEqual(rc.readline(32), b'RC2 PAIRED\n')
-
-            def poll():
+            def paired():
+                peer = self.secondary()
+                rc = service.TLSStream(peer)
+                self.assertEqual(rc.readline(timeout=.75), b'RC2 PAIRED\n')
                 self.send(peer, b'RC2 POLL\n')
-                self.assertEqual(rc.readline(32), b'RC2 IDLE\n')
+                self.assertEqual(rc.readline(timeout=.75), b'RC2 IDLE\n')
+                return peer, self.threads[-1]
+
+            def retired(peer, thread):
+                with peer:
+                    self.assert_retired(peer)
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+
+            def completed(request):
+                count = int(request)
+                self.send(primary, f'TAP_EVENT {count} 1000\n'.encode())
+                until = time.monotonic() + 1
+                while (self.control.last_event or {}).get('count') != count and time.monotonic() < until:
+                    time.sleep(.005)
+                self.assertEqual((self.control.last_event or {}).get('count'), count)
 
             def tap(request):
+                peer, thread = paired()
                 self.send(primary, b'TAP_FETCH ' + request + b'\n')
                 self.assertEqual(legacy.readline(timeout=2), b'TAP_AUDIO ' + request + b'\n')
-                poll()
+                retired(peer, thread)
                 self.send(primary, b'TAP_HEADER ' + request + b'\n')
                 self.assertEqual(legacy.read_exact(8, 2), header)
                 self.send(primary, b'TAP_READY ' + request + b'\n')
                 self.assertEqual(legacy.read_exact(len(pcm), 2), pcm)
-                poll()
                 self.send(primary, b'TAP_DONE ' + request + b' played\n')
+                completed(request)
 
             def hold(request):
+                peer, thread = paired()
                 self.send(primary, b'ROOM_BEGIN ' + request + b'\n')
                 self.assertEqual(legacy.readline(timeout=2), b'ROOM_GRANT ' + request + b'\n')
+                retired(peer, thread)
                 self.send(primary, f'ROOM_PCM {request.decode()} {len(pcm)} {zlib.crc32(pcm):08x}\n'.encode())
                 self.send(primary, pcm[:159])
-                poll()
                 self.send(primary, pcm[159:])
                 self.assertEqual(legacy.readline(timeout=2), b'ROOM_WORK ' + request + b' wintermute\n')
                 self.assertEqual(legacy.readline(timeout=2), b'ROOM_SAY ' + request + b' wintermute\n')
-                poll()
                 self.send(primary, b'ROOM_READY ' + request + b'\n')
                 self.assertEqual(legacy.read_exact(8 + len(pcm), 2), header + pcm)
                 self.send(primary, b'ROOM_PLAYED ' + request + b'\n')
+                completed(request)
 
             # Replace only the summary source and speech backend. The real
             # daemon executes both framing and legacy state transitions.
@@ -254,4 +334,5 @@ class ConsoleChannelTest(unittest.TestCase):
                 hold(b'00000002')
                 hold(b'00000003')
                 tap(b'00000004')
-                poll()
+                peer, _ = paired()
+                peer.close()
