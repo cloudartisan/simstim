@@ -157,11 +157,17 @@ static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
  if(!ok)wire_printf("LOOK_ERROR operation\n");
  fflush(stdout);
 }
-static void controls(void*bus){bool armed=false,down=false,overflow=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
+static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
  bool touch_valid=rd(touch,2,&touches,1)&&touches<=1;
  if(touch_valid){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
  bool local_override=!touch_valid||touches!=0||trigger||voice_trigger;
- remote_wire_poll(local_override,remote_clock_ms());
+ if(remote_wire_poll(local_override,remote_clock_ms()))consuming_override=true;
+ /* The press that dismisses the remote cue cannot double as a local tap
+    or hold. Keep consuming through a confirmed release, not just revocation. */
+ if(consuming_override){
+    trigger=voice_trigger=false;
+    if(touch_valid&&touches==0)consuming_override=false;
+ }
  uint8_t c;for(int j=0;j<32;++j){int n=0;if(active)n=wire_read(&c,1);else{n=usb_serial_jtag_ll_read_rxfifo(&c,1);if(n==1){owner=WIRE_USB;session=0;}else{uint32_t candidate=wifi_link_session();if(candidate){n=wifi_link_read(candidate,&c,1);if(n>0){owner=WIRE_WIFI;session=candidate;}}}if(n>0){if(!wire_transaction_begin(owner,session)){n=0;}else active=true;}}if(n<0){wire_transaction_end();active=false;used=0;overflow=false;break;}if(n!=1)break;if(c=='\n'||c=='\r'){cmd[used]=0;
  if(!overflow){
      if(!remote_wire_dispatch(cmd,local_override,remote_clock_ms)){

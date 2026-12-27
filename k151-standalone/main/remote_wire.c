@@ -6,10 +6,11 @@
 static remote_lease_t lease;
 static const remote_cue_t cue = {board_remote_show, board_remote_shown, board_remote_hide};
 
-void remote_wire_poll(bool local_override, uint32_t now_ms)
+bool remote_wire_poll(bool local_override, uint32_t now_ms)
 {
-    if (remote_lease_active(&lease))
-        remote_lease_poll(&lease, &cue, wifi_link_authenticated_wifi(), local_override, now_ms);
+    if (!remote_lease_active(&lease)) return false;
+    remote_lease_poll(&lease, &cue, wifi_link_authenticated_wifi(), local_override, now_ms);
+    return local_override;
 }
 
 bool remote_wire_dispatch(const char *command, bool local_override,

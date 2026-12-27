@@ -39,4 +39,6 @@ void board_remote_hide(void);
  * through to legacy commands, including when it arrived over USB or BLE. */
 bool remote_wire_dispatch(const char *command, bool local_override,
                           uint32_t (*clock_ms)(void));
-void remote_wire_poll(bool local_override, uint32_t now_ms);
+/* True if this input must be consumed by a reservation, even if polling
+ * simultaneously detects expiry, cue loss or a generation change. */
+bool remote_wire_poll(bool local_override, uint32_t now_ms);
