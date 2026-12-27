@@ -461,21 +461,27 @@ static bool panel_inputs_healthy;
 bool board_remote_shown(void) { return atomic_load(&remote_visible); }
 void board_remote_hide(void) { atomic_store(&remote_visible, false); }
 
-bool board_remote_show(void)
+static bool show_remote(bool active_console)
 {
     if (!xSemaphoreTake(screen_lock, pdMS_TO_TICKS(100))) return false;
+    if (active_console && board_remote_shown()) {
+        xSemaphoreGive(screen_lock);
+        return false;
+    }
     bool ok = false;
     if (panel_inputs_healthy && atomic_load(&room_phase) == PHASE_NONE) {
         portrait_visible = false;
         memset(s_frame, 0xff, sizeof(s_frame));
-        draw_text(40, 70, "REMOTE", 4, 0xffff);
-        draw_text(40, 120, "MEDIA OFF", 4, 0xffff);
+        draw_text(40, 70, "REMOTE", 4, active_console ? 0xffe0 : 0xffff);
+        draw_text(40, 120, active_console ? "CAM MIC ACCESS" : "MEDIA OFF", active_console ? 3 : 4, 0xffff);
         ok = lcd_flush() == ESP_OK;
     }
     atomic_store(&remote_visible, ok);
     xSemaphoreGive(screen_lock);
     return ok;
 }
+bool board_remote_show(void) { return show_remote(false); }
+bool board_rc2_show(void) { return show_remote(true); }
 extern const uint8_t flatline_frame[] __asm__("_binary_flatline_rgb565_start");
 static int tri(unsigned t, unsigned period) {t%=period; return (int)(t<period/2?t:period-t);}
 static void pixel(unsigned x,unsigned y,uint16_t col) {

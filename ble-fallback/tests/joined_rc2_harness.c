@@ -48,6 +48,8 @@ static void (*on_idle)(void);
 static unsigned poll_tick, release_tick, n_idle, played_tap, played_room, faults;
 static uint32_t millis, generation, random_word;
 static bool in_controls;
+static bool browser_mode, remote_cue;
+static unsigned remote_media, remote_moves;
 static jmp_buf control_return;
 static char offer[RC2_OFFER_SIZE];
 static unsigned mutex, frames, capture_leg;
@@ -56,10 +58,16 @@ static void *touch;
 static const uint8_t clip[1], endclip[1], quiet_clip[1], quiet_end[1], fail_clip[1], fail_end[1];
 
 static void controls(void *bus);
+static void active_controls(void);
 static void vTaskDelay(TickType_t delay)
 {
     millis += delay;
     if (in_controls && delay == 40 && ++poll_tick > release_tick) longjmp(control_return, 1);
+    if (browser_mode && !in_controls) {
+        if (delay == 80 || delay == 500) on_idle();
+        active_controls();
+        return;
+    }
     if (delay == 500 && !in_controls) {
         ++n_idle;
         on_idle();
@@ -100,7 +108,7 @@ static int esp_tls_get_conn_sockfd(esp_tls_t *conn, int *fd) { *fd = conn->fd; r
 static ssize_t esp_tls_conn_write(esp_tls_t *conn, const char *p, size_t n)
 {
     (void)conn;
-    return transmit(1, p, n > 2 ? 2 : n);
+    return transmit(1, p, browser_mode && n > 64 ? 61 : n > 2 ? 2 : n);
 }
 static ssize_t esp_tls_conn_read(esp_tls_t *conn, char *p, size_t n)
 {
@@ -136,8 +144,10 @@ static bool rd(void *dev, unsigned reg, uint8_t *out, size_t len)
     return true;
 }
 bool board_remote_show(void) { ++faults; return false; }
-bool board_remote_shown(void) { return false; }
-void board_remote_hide(void) { ++faults; }
+bool board_rc2_show(void)
+{ if (!browser_mode || remote_cue) { ++faults; return false; } return remote_cue = true; }
+bool board_remote_shown(void) { return remote_cue; }
+void board_remote_hide(void) { if (!remote_cue) ++faults; remote_cue = false; }
 bool room_touch(void) { return false; }
 bool board_room_active(enum room_phase phase) { return phase == panel; }
 bool board_room_frame(unsigned agent, enum room_phase previous, enum room_phase phase, unsigned frame)
@@ -146,11 +156,13 @@ void board_room_end(void) { panel = PHASE_NONE; capture_leg = 0; }
 bool room_mic_acquire(void) { return true; }
 bool room_mic_release(void) { return true; }
 bool mic_open(void) { frames = 0; ++capture_leg; return true; }
+bool mic_open_guarded(bool (*allowed)(void)) { return allowed() && mic_open(); }
 bool mic_close(void) { return true; }
 bool mic_frame(int16_t samples[SAMPLES])
 {
     /* Four voiced frames, then silence; the follow-up leg is all quiet. */
-    for (unsigned i = 0; i < SAMPLES; ++i) samples[i] = capture_leg == 1 && frames < 4 ? 1000 : 0;
+    for (unsigned i = 0; i < SAMPLES; ++i)
+        samples[i] = browser_mode ? (i == 0 ? INT16_MIN : 0) : capture_leg == 1 && frames < 4 ? 1000 : 0;
     ++frames;
     return true;
 }
@@ -172,10 +184,32 @@ bool room_play(const uint8_t *p, size_t n, unsigned agent)
 }
 static void dispatch_look(i2c_master_bus_handle_t bus, const char *cmd)
 { (void)bus; (void)cmd; ++faults; }
+static int i2c_master_transmit_receive(void *dev, const uint8_t *reg, size_t tx,
+                                      uint8_t *out, size_t rx, int timeout)
+{
+    return tx == 1 && timeout == 25 && rd(dev, *reg, out, rx) ? ESP_OK : -1;
+}
+bool camera_rc2_frame(i2c_master_bus_handle_t bus, uint8_t *video, rc2_guard_t guard)
+{
+    if (bus || !browser_mode || !remote_cue || !guard()) { ++faults; return false; }
+    ++remote_media;
+    for (size_t i = 0; i < RC2_VIDEO_BYTES; i += 2) { video[i] = 0xf8; video[i + 1] = 0; }
+    return guard();
+}
+bool motor_rc2(i2c_master_bus_handle_t bus, rc2_command_t command, rc2_guard_t guard)
+{
+    if (bus || !browser_mode || !remote_cue || !guard() || command != RC2_HOME) {
+        ++faults;
+        return false;
+    }
+    ++remote_moves;
+    return true;
+}
 
 #include "wire_io.c"
 #include "room_voice.c"
 #include "remote_channel.c"
+#include "rc2_hardware.inc"
 #include "tap.inc"
 /* Do not change the actual test runner stdin flags. */
 static int controls_fcntl(int fd, int op, int flags)
@@ -183,6 +217,16 @@ static int controls_fcntl(int fd, int op, int flags)
 #define fcntl controls_fcntl
 #include "controls.inc"
 #undef fcntl
+
+static void active_controls(void)
+{
+    poll_tick = release_tick = 0;
+    if (setjmp(control_return) == 0) {
+        in_controls = true;
+        controls(NULL);
+    }
+    in_controls = false;
+}
 
 int joined_start(int (*rx)(int, void *, size_t), int (*tx)(int, const void *, size_t),
                  void (*idle)(void))
@@ -212,3 +256,18 @@ unsigned joined_run(int fd, int gesture)
 unsigned joined_taps(void) { return played_tap; }
 unsigned joined_holds(void) { return played_room; }
 unsigned joined_faults(void) { return faults; }
+
+unsigned joined_browser(int fd)
+{
+    browser_mode = true;
+    remote_media = remote_moves = 0;
+    char pair[RC2_PAIR_SIZE];
+    uint32_t bound = wifi_link_rc2_pair(pair);
+    esp_tls_t conn = {.fd = fd};
+    run_channel(&conn, bound, pair);
+    active_controls();
+    browser_mode = false;
+    if (remote_cue) ++faults;
+    return remote_media;
+}
+unsigned joined_moves(void) { return remote_moves; }

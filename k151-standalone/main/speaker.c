@@ -6,6 +6,9 @@
 #include "wire_io.h"
 #include "room_voice.h"
 #include "remote_lease.h"
+#include "remote_channel.h"
+#include "simstim_public_config.h"
+#include "mbedtls/platform_util.h"
 #include "wifi_link.h"
 #include "ble_channel.h"
 #include <unistd.h>
@@ -157,18 +160,80 @@ static void dispatch_look(i2c_master_bus_handle_t bus,const char *cmd){
  if(!ok)wire_printf("LOOK_ERROR operation\n");
  fflush(stdout);
 }
+#if SIMSTIM_CONSOLE_PORT
+extern bool camera_rc2_frame(i2c_master_bus_handle_t, uint8_t *, rc2_guard_t);
+extern bool motor_rc2(i2c_master_bus_handle_t, rc2_command_t, rc2_guard_t);
+
+static bool rc2_touch_clear(void)
+{
+    uint8_t reg = 2, sample = 0xff;
+    return i2c_master_transmit_receive(touch, &reg, 1, &sample, 1, 25) == ESP_OK && sample == 0;
+}
+
+static bool rc2_execute(rc2_command_t command, rc2_media_t **out, rc2_guard_t guard, void *bus)
+{
+    enum { MEDIA_AUDIO_FRAMES = 12 };
+    _Static_assert(MEDIA_AUDIO_FRAMES * SAMPLES * 2 <= RC2_AUDIO_MAX, "RC2 audio exceeds mailbox capacity");
+    if (command != RC2_MEDIA) return motor_rc2(bus, command, guard);
+    if (!guard()) return false;
+    rc2_media_t *media = heap_caps_malloc(sizeof *media, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!media) return false;
+    *out = media;
+    media->audio_bytes = 0;
+    if (!camera_rc2_frame(bus, media->video, guard) || !guard() || !room_mic_acquire()) return false;
+
+    /* Twelve 20ms chunks from MIC1, with setup, each blocking I2S read and
+     * publication covered by the same cue/lease/generation/touch guard. */
+    int16_t samples[SAMPLES];
+    bool ok = mic_open_guarded(guard);
+    for (unsigned frame = 0; ok && frame < MEDIA_AUDIO_FRAMES; ++frame) {
+        ok = guard() && mic_frame(samples) && guard();
+        if (!ok) break;
+        for (unsigned s = 0; s < SAMPLES; ++s) {
+            uint16_t sample = (uint16_t)samples[s];
+            media->audio[media->audio_bytes++] = (uint8_t)sample;
+            media->audio[media->audio_bytes++] = (uint8_t)(sample >> 8);
+        }
+    }
+    mbedtls_platform_zeroize(samples, sizeof samples);
+    bool closed = mic_close();
+    bool restored = room_mic_release();
+    return ok && closed && restored && guard();
+}
+#endif
+
 static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
  bool touch_valid=rd(touch,2,&touches,1)&&touches<=1;
  if(touch_valid){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
  bool local_override=!touch_valid||touches!=0||trigger||voice_trigger;
  if(remote_wire_poll(local_override,remote_clock_ms()))consuming_override=true;
+#if SIMSTIM_CONSOLE_PORT
+ if(rc2_controls_observe(local_override))consuming_override=true;
+#endif
  /* The press that dismisses the remote cue cannot double as a local tap
     or hold. Keep consuming through a confirmed release, not just revocation. */
  if(consuming_override){
     trigger=voice_trigger=false;
     if(touch_valid&&touches==0)consuming_override=false;
  }
- uint8_t c;for(int j=0;j<32;++j){int n=0;if(active)n=wire_read(&c,1);else{n=usb_serial_jtag_ll_read_rxfifo(&c,1);if(n==1){owner=WIRE_USB;session=0;}else{uint32_t candidate=wifi_link_session();if(candidate){n=wifi_link_read(candidate,&c,1);if(n>0){owner=WIRE_WIFI;session=candidate;}}}if(n>0){if(!wire_transaction_begin(owner,session)){n=0;}else active=true;}}if(n<0){wire_transaction_end();active=false;used=0;overflow=false;break;}if(n!=1)break;if(c=='\n'||c=='\r'){cmd[used]=0;
+ uint8_t c;for(int j=0;j<32;++j){int n=0;if(active)n=wire_read(&c,1);else{n=usb_serial_jtag_ll_read_rxfifo(&c,1);if(n==1){owner=WIRE_USB;session=0;}else{uint32_t candidate=wifi_link_session();if(candidate){n=wifi_link_read(candidate,&c,1);if(n>0){owner=WIRE_WIFI;session=candidate;}}}if(n>0){
+#if SIMSTIM_CONSOLE_PORT
+    rc2_local_begin();
+#endif
+    if(!wire_transaction_begin(owner,session)){
+#if SIMSTIM_CONSOLE_PORT
+        rc2_local_end();
+#endif
+        n=0;
+    }else active=true;
+ }}if(n<0){
+    if(active){wire_transaction_end();
+#if SIMSTIM_CONSOLE_PORT
+        rc2_local_end();
+#endif
+    }
+    active=false;used=0;overflow=false;break;
+ }if(n!=1)break;if(c=='\n'||c=='\r'){cmd[used]=0;
  if(!overflow){
      if(!remote_wire_dispatch(cmd,local_override,remote_clock_ms)){
          if(owner==WIRE_USB&&!strcmp(cmd,"WIFI_PROVISION"))simstim_wifi_provision_usb();
@@ -176,9 +241,34 @@ static void controls(void*bus){bool armed=false,down=false,overflow=false,consum
          else dispatch_look(bus,cmd);
      }
  }
- used=0;overflow=false;wire_transaction_end();active=false;}else if(c<32||c>126||used>=sizeof(cmd)-1)overflow=true;else cmd[used++]=(char)c;}
- if(voice_trigger&&!active){armed=false;down=false;idle=0;uint32_t link=wifi_link_session();if(link&&wire_transaction_begin(WIRE_WIFI,link)){room_voice_turn();wire_transaction_end();}}
- expire_update();if(trigger&&!active){armed=false;down=false;idle=0;uint32_t tap_session=wifi_link_session();wire_owner_t tap_owner=tap_session?WIRE_WIFI:WIRE_USB;if(wire_transaction_begin(tap_owner,tap_session)){static uint32_t event_count;uint32_t uptime_ms=(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS);wire_printf("TAP_EVENT %lu %lu\n",(unsigned long)++event_count,(unsigned long)uptime_ms);tap_update();wire_transaction_end();}}vTaskDelay(pdMS_TO_TICKS(40));}}
+ used=0;overflow=false;wire_transaction_end();active=false;
+#if SIMSTIM_CONSOLE_PORT
+ rc2_local_end();
+#endif
+ }else if(c<32||c>126||used>=sizeof(cmd)-1)overflow=true;else cmd[used++]=(char)c;}
+ if(voice_trigger&&!active){armed=false;down=false;idle=0;uint32_t link=wifi_link_session();
+#if SIMSTIM_CONSOLE_PORT
+    rc2_local_begin();
+#endif
+    if(link&&wire_transaction_begin(WIRE_WIFI,link)){room_voice_turn();wire_transaction_end();}
+#if SIMSTIM_CONSOLE_PORT
+    rc2_local_end();
+#endif
+ }
+ expire_update();if(trigger&&!active){armed=false;down=false;idle=0;uint32_t tap_session=wifi_link_session();wire_owner_t tap_owner=tap_session?WIRE_WIFI:WIRE_USB;
+#if SIMSTIM_CONSOLE_PORT
+    rc2_local_begin();
+#endif
+    if(wire_transaction_begin(tap_owner,tap_session)){static uint32_t event_count;uint32_t uptime_ms=(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS);wire_printf("TAP_EVENT %lu %lu\n",(unsigned long)++event_count,(unsigned long)uptime_ms);tap_update();wire_transaction_end();}
+#if SIMSTIM_CONSOLE_PORT
+    rc2_local_end();
+#endif
+ }
+#if SIMSTIM_CONSOLE_PORT
+ if(!active && rc2_controls_poll(local_override||consuming_override, rc2_touch_clear, rc2_execute, bus))
+    consuming_override=true;
+#endif
+ vTaskDelay(pdMS_TO_TICKS(40));}}
 static bool speaker_tx_init(void){
  i2s_chan_config_t ch=I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0,I2S_ROLE_MASTER);ch.auto_clear=true;if(i2s_new_channel(&ch,&tx,NULL)!=ESP_OK)return false;
  i2s_std_config_t cfg={.clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(16000),.slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_STEREO),.gpio_cfg={.mclk=I2S_GPIO_UNUSED,.bclk=34,.ws=33,.dout=13,.din=I2S_GPIO_UNUSED}};

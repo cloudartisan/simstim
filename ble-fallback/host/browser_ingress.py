@@ -1,9 +1,9 @@
-"""Ingress policy only: no listener, route, token issuer, or action dispatch.
+"""Identity and origin policy for the separate browser console listener.
 
 Designed for tailnet-only Tailscale Serve over a permission-restricted Linux
 Unix socket, using the request shape in Tailscale 1.106.6 (30c547a20).
 Candidate command, not a deployment instruction:
-    tailscale serve --https=443 unix:/run/simstim/browser-ingress.sock
+    tailscale serve --https=8443 unix:/run/simstim-console/browser.sock
 
 Configure the real proxy UID, login and canonical HTTPS origin outside source
 control. A shared UID is not a process boundary: every process able to connect
@@ -72,12 +72,15 @@ class BrowserIngress:
             raise ValueError('invalid configured login')
         if not isinstance(self.https_origin, str) or not self.https_origin.startswith(_HTTPS):
             raise ValueError('expected a canonical HTTPS origin')
-        host = self.https_origin[len(_HTTPS):]
+        host, colon, port = self.https_origin[len(_HTTPS):].partition(':')
+        if colon and (not re.fullmatch(r'[1-9][0-9]{0,4}', port)
+                      or int(port) > 65535 or port == '443'):
+            raise ValueError('expected canonical non-default HTTPS port')
         labels = host.split('.')
         if (len(host) > 253 or len(labels) < 2
                 or not all(_DNS_LABEL.fullmatch(label) for label in labels)
                 or not labels[-1][0].isalpha()):
-            raise ValueError('expected canonical DNS host at the default HTTPS port')
+            raise ValueError('expected canonical HTTPS DNS host')
 
     def allows(self, conn: socket.socket, method: str, headers: HTTPMessage, *,
                verify_csrf: Callable[[str], bool] | None = None) -> bool:

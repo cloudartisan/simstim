@@ -52,6 +52,16 @@ class BrowserIngressTest(unittest.TestCase):
         self.assertTrue(self.request())
         self.assertTrue(self.request(method='HEAD'))
 
+    def test_dedicated_https_port_is_part_of_host_and_origin(self):
+        authority = HOST + ':8443'
+        origin = 'https://' + authority
+        gate = ingress.BrowserIngress(os.geteuid(), LOGIN, origin)
+        headers = {'X-Forwarded-Host': authority, 'Origin': origin, 'X-Simstim-CSRF': 'proof'}
+        verify = lambda value: value == 'proof'
+        self.assertTrue(self.request('POST', headers, gate=gate, csrf=verify))
+        self.assertFalse(self.request('POST', headers | {'Origin': ORIGIN}, gate=gate, csrf=verify))
+        self.assertFalse(self.request('POST', headers | {'X-Forwarded-Host': HOST}, gate=gate, csrf=verify))
+
     def test_wrong_uid_with_valid_headers(self):
         wrong_uid = 65534 if os.geteuid() != 65534 else 65533
         self.assertFalse(self.request(gate=self.gate(wrong_uid)))

@@ -158,6 +158,16 @@ class MotorBehaviorTests(unittest.TestCase):
         self.assertIn("stage=survey_waypoint_1", result.stdout)
         self.assertIn("yaw_raw=440", result.stdout)
 
+    def test_rc2_revocation_aborts_in_progress_and_deenergizes_both_axes(self):
+        result = self.run_scenario("rc2_abort")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_rc2_nudge_drives_one_axis_and_deenergizes_after_settling(self):
+        result = self.run_scenario("rc2_nudge")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_absolute_home_from_offset(self):
         result = self.run_scenario("home")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

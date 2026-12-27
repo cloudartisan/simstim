@@ -258,6 +258,13 @@ class ConsoleChannelTest(unittest.TestCase):
                     self.assert_disconnected(peer.recv)
             self.threads[-2].join(2)
 
+    def test_secondary_listener_requires_a_literal_lan_or_loopback_address(self):
+        for address in ('0.0.0.0', '8.8.8.8', '100.64.1.2', '::1', 'localhost'):
+            with self.subTest(address=address), self.assertRaisesRegex(ValueError, 'RC2 bind'):
+                dual.console_bind_address(address)
+        for address in ('127.0.0.1', '192.168.1.9', '172.16.1.9', '10.1.2.3'):
+            self.assertEqual(dual.console_bind_address(address), address)
+
     def test_real_listener_stop_interrupts_inflight_tls_handshake(self):
         cls = getattr(dual, 'ConsoleListener', None)
         self.assertIsNotNone(cls, 'no stoppable RC2 listener')

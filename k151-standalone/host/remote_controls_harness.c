@@ -7,19 +7,32 @@
 #include "remote_lease.h"
 #include "wifi_link.h"
 #include "wire_io.h"
+#ifdef RC2_TEST
+#include <limits.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include "remote_channel.h"
+#define SIMSTIM_CONSOLE_PORT 18768
+static void stage_rc2(void), receipt_rc2(void);
+#endif
 
 typedef void *i2c_master_bus_handle_t;
 typedef uint32_t TickType_t;
 #define pdMS_TO_TICKS(ms) (ms)
 #define portTICK_PERIOD_MS 1
 static void *touch;
-static size_t tick, start_tick = 3, command_offset, finish;
+static size_t tick, start_tick = 3, finish;
+#ifndef RC2_TEST
+static size_t command_offset;
+#endif
 static size_t held_at = 4, release_at, fresh_at, fresh_release;
 static bool pressed_during_draw, ready, denied, cue;
 static unsigned taps, holds;
 static wire_owner_t owner;
 static uint32_t generation;
+#ifndef RC2_TEST
 static const char start[] = "RC1 START 0123456789abcdef\n";
+#endif
 
 static uint32_t remote_clock_ms(void) { return (uint32_t)(tick * 40); }
 static TickType_t xTaskGetTickCount(void) { return remote_clock_ms(); }
@@ -34,10 +47,17 @@ static bool rd(void *dev, unsigned reg, uint8_t *out, size_t len)
 static void vTaskDelay(TickType_t delay)
 {
     assert(delay == 40);
+#ifdef RC2_TEST
+    if (tick == start_tick) receipt_rc2();
+#endif
     size_t first_pressed_poll = pressed_during_draw ? start_tick + 1 : held_at;
     if (ready && tick == start_tick) assert(cue);
     if (ready && tick >= first_pressed_poll) assert(!cue);
-    if (++tick != finish) return;
+    ++tick;
+#ifdef RC2_TEST
+    if (tick == start_tick) stage_rc2();
+#endif
+    if (tick != finish) return;
     assert(!cue);
     printf("ready=%d denied=%d tap=%u hold=%u\n", ready, denied, taps, holds);
     exit(0);
@@ -68,9 +88,14 @@ void wire_transaction_end(void) { generation = 0; }
 int wifi_link_read(uint32_t session, void *out, size_t n)
 {
     assert(session == 7 && n == 1);
+#ifdef RC2_TEST
+    (void)out;
+    return 0;
+#else
     if (tick != start_tick || command_offset == sizeof(start) - 1) return 0;
     *(char *)out = start[command_offset++];
     return 1;
+#endif
 }
 int wire_read(void *out, size_t n) { return wifi_link_read(generation, out, n); }
 int wire_printf(const char *fmt, ...) { assert(strncmp(fmt, "TAP_EVENT ", 10) == 0); return 0; }
@@ -89,6 +114,30 @@ bool board_remote_show(void)
 }
 bool board_remote_shown(void) { return cue; }
 void board_remote_hide(void) { cue = false; }
+
+#ifdef RC2_TEST
+bool board_rc2_show(void) { return board_remote_show(); }
+static int64_t esp_timer_get_time(void) { return (int64_t)tick * 40000; }
+static void mbedtls_platform_zeroize(void *p, size_t n) { memset(p, 0, n); }
+#include "rc2_state.inc"
+/* Script the network task at the atomic handoff, not the consent state. */
+static void stage_rc2(void)
+{
+    atomic_store(&pair_generation, 7);
+    request = RC2_START;
+    atomic_store(&slot, READY);
+}
+static void receipt_rc2(void)
+{
+    assert(atomic_load(&slot) == DONE && !response);
+    ready = success;
+    denied = !success;
+    discard_request();
+}
+static bool rc2_touch_clear(void) { uint8_t n; return rd(touch, 2, &n, 1) && !n; }
+static bool rc2_execute(rc2_command_t c, rc2_media_t **out, rc2_guard_t guard, void *bus)
+{ (void)c; (void)out; (void)guard; (void)bus; abort(); }
+#endif
 
 /* Include the production controls function verbatim, like test_motor_dispatch. */
 #include "controls.inc"

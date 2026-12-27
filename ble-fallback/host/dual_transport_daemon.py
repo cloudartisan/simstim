@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -27,6 +28,9 @@ sys.path.insert(0, str(PROJECT / "tools"))
 import service
 import look_room
 import bluez_gatt
+from browser_console import BrowserConsole
+from browser_ingress import BrowserIngress
+from console_backend import ConsoleBackend
 
 WIFI_BIND = service.BIND
 WIFI_PORT = service.PORT
@@ -57,6 +61,7 @@ class SharedControl(service.Control):
         self._console_lock = threading.Lock()
         self._console_offer = None
         self._console_peer = None
+        self.browser_backend = ConsoleBackend(self)
         self._primary_busy = 0
         self.diagnostics = {"ble_mtu": 23, "ble_fragment_limit": bluez_gatt.payload_limit_for_mtu(23),
                             "ble_last_error": None, "reconnect_backoff_s": 1}
@@ -99,6 +104,7 @@ class SharedControl(service.Control):
 
     def _drop_console_peer(self):
         peer, self._console_peer = self._console_peer, None
+        self.browser_backend.detach()
         if peer is not None:
             abort_socket(peer)
 
@@ -127,7 +133,7 @@ class SharedControl(service.Control):
             return False
         # Reject a known TCP FIN/reset even before the primary TLS owner wakes.
         # A successful poll here is not proof of liveness; only the owner may
-        # process TLS records, and no console action is supported by RC2.
+        # process TLS records. Legacy blocking work retires RC2 before entry.
         fd = offer[1].sock.fileno()
         if fd < 0:
             return False
@@ -193,10 +199,10 @@ class SharedControl(service.Control):
         return super()._submit(command, timeout)
 
 
-def make_wifi_listener(port=None):
+def make_wifi_listener(port=None, *, bind=None):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((WIFI_BIND, WIFI_PORT if port is None else port))
+    listener.bind((WIFI_BIND if bind is None else bind, WIFI_PORT if port is None else port))
     listener.listen(4)
     listener.settimeout(.25)
     return listener
@@ -254,26 +260,69 @@ def _console_session(control, tls, peer, cancel):
             control._console_peer = cancel
         stream.write(b'RC2 PAIRED\n')
         while stream.readline(limit=16, timeout=3) == b'RC2 POLL\n':
+            backend = control.browser_backend
             with control._console_lock:
-                if control._console_peer is not cancel or not control.console_live(offer):
+                if (control._console_peer is not cancel or not control.console_live(offer)
+                        or backend.expired()):
                     return
-            stream.write(b'RC2 IDLE\n')
+                request = backend.pending
+            if request is None:
+                stream.write(b'RC2 IDLE\n')
+                continue
+            result = _console_exchange(stream, request)
+            with control._console_lock:
+                if (control._console_peer is not cancel or not control.console_live(offer)
+                        or backend.pending is not request or backend.expired()):
+                    return
+                backend.complete(request, result)
     except (OSError, ValueError, service.WirelessError):
         pass
     finally:
         if stream is not None:
             with control._console_lock:
                 if control._console_peer is cancel:
-                    control._console_peer = None
+                    control._drop_console_peer()
         (stream or peer).close()
+
+
+def _console_exchange(stream, request):
+    stream.command_deadline = request.deadline
+    try:
+        stream.write(b'RC2 ' + request.verb + b'\n')
+        line = stream.readline(limit=40, deadline=request.deadline)
+        if request.verb != b'MEDIA':
+            if line != b'RC2 OK\n':
+                raise service.WirelessError('invalid RC2 receipt')
+            return True
+        match = re.fullmatch(rb'RC2 DATA 38400 ([1-9][0-9]{0,3})\n', line)
+        if match is None or not 2 <= (audio := int(match[1])) <= 8192 or audio % 2:
+            raise service.WirelessError('invalid RC2 media header')
+        remaining = request.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('RC2 body exceeded deadline')
+        data = stream.read_exact(38400 + audio, timeout=remaining)
+        return bytes(data[:38400]), bytes(data[38400:])
+    finally:
+        stream.command_deadline = None
+
+
+def console_bind_address(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ValueError('RC2 bind requires a literal IPv4 address') from None
+    lan = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+    if not address.is_loopback and not any(address in ipaddress.IPv4Network(n) for n in lan):
+        raise ValueError('RC2 bind requires a private LAN or isolated loopback address')
+    return str(address)
 
 
 class ConsoleListener:
     """One accept/handshake worker; own accepted sockets until teardown."""
-    def __init__(self, control, tls, port):
+    def __init__(self, control, tls, port, *, bind='127.0.0.1'):
         self.control = control
         self.tls = tls
-        self.listener = make_wifi_listener(port)
+        self.listener = make_wifi_listener(port, bind=console_bind_address(bind))
         self.address = self.listener.getsockname()
         self.stopping = threading.Event()
         self.accepted = threading.Event()
@@ -319,11 +368,22 @@ class ConsoleListener:
 
 
 async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path: Path | None,
-                wifi_enabled=True, console_port=None):
+                wifi_enabled=True, console_port=None, browser_socket=None):
     elf_path = service.release_elf_path()
     expected = os.environ.get("SIMSTIM_ELF_SHA256", "") or None
     key = service.load_key(key_path)
     control = SharedControl(state_path)
+    browser = None
+    if browser_socket is not None:
+        if console_port is None:
+            raise service.WirelessError('browser requires an explicit RC2 port')
+        try:
+            policy = BrowserIngress(int(os.environ['SIMSTIM_BROWSER_PROXY_UID']),
+                                    os.environ['SIMSTIM_BROWSER_LOGIN'],
+                                    os.environ['SIMSTIM_BROWSER_ORIGIN'])
+        except (KeyError, ValueError):
+            raise service.WirelessError('invalid or missing browser ingress policy') from None
+        browser = BrowserConsole(browser_socket, policy, control.browser_backend)
     control.room = service.room_voice.configured_room()
     if control.room is not None:
         if not expected:
@@ -332,6 +392,7 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
     if console_port is not None:
         if not wifi_enabled or not 1 <= console_port <= 65535 or console_port == WIFI_PORT:
             raise service.WirelessError('console requires Wi-Fi and a distinct TCP port')
+        console_bind = console_bind_address(os.environ.get('SIMSTIM_CONSOLE_BIND', '127.0.0.1'))
         if not expected:
             raise service.WirelessError('console requires an exact configured ELF pin')
         expected = look_room.verify_board_elf(elf_path, expected)
@@ -370,7 +431,9 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
     try:
         if console_port is not None:
             console_tls = service.OpenSSLPSK(key, service.IDENTITY + '-rc2')
-            console_listener = ConsoleListener(control, console_tls, console_port)
+            console_listener = ConsoleListener(control, console_tls, console_port, bind=console_bind)
+        if browser is not None:
+            browser.start()
         objects, owner, up_q, down_q, notify_worker = bluez_gatt.create_application(control=control, tls=tls)
         control._ble_owner = owner
         disconnect_handler = await bluez_gatt.install_disconnect_watcher(bus, owner, owner.bridge)
@@ -401,6 +464,8 @@ async def serve(adapter: str, *, key_path: Path, operator_path: Path, state_path
             control.console_enabled = False
             control.retire_console()
             console_listener.stop()
+        if browser is not None:
+            browser.close()
         bluez_gatt.remove_disconnect_watcher(bus, disconnect_handler)
         if app_registered:
             await bluez_gatt.unregister_application(bus, adapter, objects)
@@ -423,11 +488,12 @@ def main():
     parser.add_argument("--operator-socket", type=Path, default=service.OPSOCK)
     parser.add_argument("--state", type=Path)
     parser.add_argument("--no-wifi-listener", action="store_true")
-    parser.add_argument("--console-port", type=int, help="opt into the idle-only RC2 device link")
+    parser.add_argument("--console-port", type=int, help="opt into the RC2 device link")
+    parser.add_argument("--browser-socket", type=Path, help="opt into private Unix HTTPS-proxy ingress")
     args = parser.parse_args()
     asyncio.run(serve(args.adapter, key_path=args.key, operator_path=args.operator_socket,
                       state_path=args.state, wifi_enabled=not args.no_wifi_listener,
-                      console_port=args.console_port))
+                      console_port=args.console_port, browser_socket=args.browser_socket))
 
 if __name__ == "__main__":
     main()

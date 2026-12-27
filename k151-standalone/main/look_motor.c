@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "wire_io.h"
+#include "remote_channel.h"
 #include "simstim_public_config.h"
 
 #include "driver/gpio.h"
@@ -71,6 +72,9 @@
 static i2c_master_dev_handle_t s_py32;
 static bool s_uart_ready;
 static bool s_busy;
+static bool s_shutdown_unconfirmed;
+static rc2_guard_t s_motion_guard;
+static bool motion_allowed(void) { return !s_motion_guard || s_motion_guard(); }
 static const char *s_stage = "preflight";
 static TickType_t s_yaw_sample_tick, s_pitch_sample_tick;
 
@@ -143,14 +147,15 @@ static bool add_py32(i2c_master_bus_handle_t bus)
 
 static bool py32_read(uint8_t reg, uint8_t *value)
 {
-    return s_py32 && value &&
-        i2c_master_transmit_receive(s_py32, &reg, 1, value, 1, 100) == ESP_OK;
+    return s_py32 && value && motion_allowed() &&
+        i2c_master_transmit_receive(s_py32, &reg, 1, value, 1, s_motion_guard ? 25 : 100) == ESP_OK;
 }
 
 static bool py32_write(uint8_t reg, uint8_t value)
 {
     const uint8_t tx[2] = {reg, value};
-    return s_py32 && i2c_master_transmit(s_py32, tx, sizeof(tx), 100) == ESP_OK;
+    return s_py32 && motion_allowed() &&
+        i2c_master_transmit(s_py32, tx, sizeof(tx), s_motion_guard ? 25 : 100) == ESP_OK;
 }
 
 static bool pull_bit(uint8_t reg,bool on){
@@ -220,13 +225,19 @@ static bool servo_exchange(const uint8_t *tx, size_t tx_len, uint8_t id,
     const size_t expected = (size_t)data_count + 6u;
     TickType_t started = xTaskGetTickCount();
     TickType_t budget = pdMS_TO_TICKS(timeout_ms);
-    if (!tx || !reply || expected > MOTOR_RX_CAPACITY) return false;
+    if (!tx || !reply || expected > MOTOR_RX_CAPACITY || !motion_allowed()) return false;
     uart_flush_input(MOTOR_UART);
     if (uart_write_bytes(MOTOR_UART, (const char *)tx, tx_len) != (int)tx_len ||
-        uart_wait_tx_done(MOTOR_UART, pdMS_TO_TICKS(100)) != ESP_OK) return false;
+        uart_wait_tx_done(MOTOR_UART, pdMS_TO_TICKS(s_motion_guard ? 20 : 100)) != ESP_OK) return false;
     while ((xTaskGetTickCount() - started) < budget) {
+        /* Do not perform an I2C touch sample for every received byte of a
+         * short UART packet. Check before TX and during every empty RX wait. */
         uint8_t byte;
-        if (uart_read_bytes(MOTOR_UART, &byte, 1, pdMS_TO_TICKS(2)) != 1) continue;
+        TickType_t tick = pdMS_TO_TICKS(2);
+        if (uart_read_bytes(MOTOR_UART, &byte, 1, tick ? tick : 1) != 1) {
+            if (!motion_allowed()) return false;
+            continue;
+        }
         if (used == sizeof(rx)) {
             memmove(rx, rx + 1, --used);
         }
@@ -241,7 +252,7 @@ static bool servo_exchange(const uint8_t *tx, size_t tx_len, uint8_t id,
             if (rx[i + expected - 1] != (uint8_t)(~sum & 0xffu)) continue;
             if(rx[i+4]!=0){if(expected!=tx_len||memcmp(rx+i,tx,tx_len))wire_bad_status++;continue;}
             memcpy(reply, rx + i, expected);
-            return true;
+            return motion_allowed();
         }
     }
     return false;
@@ -469,7 +480,7 @@ static bool begin_session(i2c_master_bus_handle_t bus, const char *action,
         telemetry(action ? action : "invalid", "failed", NULL, "device_calibration_missing_or_invalid");
         return false;
     }
-    if (!bus || !action || !start || s_busy) {
+    if (!bus || !action || !start || s_busy || s_shutdown_unconfirmed) {
         telemetry(action ? action : "invalid", "failed", NULL, "invalid_or_busy");
         return false;
     }
@@ -624,7 +635,7 @@ static bool motor_probe(i2c_master_bus_handle_t bus)
     bool gate_before_ok = false, gate_on_ok = false, gate_off_ok = false;
     bool bus_ok = false, axes_ok = false, rail_may_have_changed = false;
     wire_rx=wire_echo=wire_bad_status=0;
-    if (!bus || s_busy || !add_py32(bus)) goto done;
+    if (!bus || s_busy || s_shutdown_unconfirmed || !add_py32(bus)) goto done;
     s_busy = true;
     gate_before_ok = py32_read(MOTOR_VM_EN_REG, &before_latch) &&
                      py32_read(0x03, &before_dir) && (before_dir & 1u);
@@ -671,6 +682,105 @@ done:
 /* Fixed base-relative centre, not the last resting pose. */
 static bool centre_goal(motor_pose_t *goal){return pose_at(0,30,goal);}
 static bool at_goal(const motor_pose_t *p,const motor_pose_t *g){return abs(p->yaw_raw-g->yaw_raw)<=9 && abs(p->pitch_raw-g->pitch_raw)<=9;}
+
+/* Torque-off must not wait on status replies on a revoked/faulted leg.
+ * The cached latch has the other bits preserved; independently remove motor
+ * power before the slower pull-down/low readback. Only controls owns this bus
+ * client's servo gate. */
+static void remote_emergency_off(uint8_t latch)
+{
+    for (uint8_t id = MOTOR_YAW_ID; id <= MOTOR_PITCH_ID; ++id) {
+        uint8_t tx[] = {0xff, 0xff, id, 4, 3, MOTOR_REG_TORQUE, 0, 0};
+        tx[7] = checksum(tx, 7);
+        (void)uart_write_bytes(MOTOR_UART, (const char *)tx, sizeof tx);
+    }
+    (void)uart_wait_tx_done(MOTOR_UART, pdMS_TO_TICKS(20));
+    const uint8_t off[] = {MOTOR_VM_EN_REG, (uint8_t)(latch & ~1u)};
+    (void)i2c_master_transmit(s_py32, off, sizeof off, 25);
+}
+
+bool motor_rc2(i2c_master_bus_handle_t bus, rc2_command_t command, rc2_guard_t guard)
+{
+    if (command < RC2_LEFT || command > RC2_HOME || !bus || !guard || !guard() ||
+        !calibration_valid() || s_busy || s_shutdown_unconfirmed) return false;
+    s_busy = true;
+    s_motion_guard = guard;
+    uint8_t latch, dir;
+    bool may_have_power = false, ok = false;
+    motor_pose_t from, goal, actual;
+    if (!add_py32(bus) || !py32_read(MOTOR_VM_EN_REG, &latch) || !py32_read(0x03, &dir) ||
+        (latch & 1u) || !(dir & 1u) || !uart_start() || !guard()) goto end;
+    may_have_power = true;
+    if (!rail_set(true)) goto end;
+
+    TickType_t start = xTaskGetTickCount();
+    int yaw_raw, pitch_raw;
+    while (!read_word(MOTOR_YAW_ID, MOTOR_REG_PRESENT_POS, &yaw_raw) ||
+           !read_word(MOTOR_PITCH_ID, MOTOR_REG_PRESENT_POS, &pitch_raw)) {
+        if (!guard() || xTaskGetTickCount() - start >= pdMS_TO_TICKS(1500)) goto end;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!pose_from_raw(yaw_raw, pitch_raw, &from) || !torque_release()) goto end;
+    if (command == RC2_HOME) {
+        if (!centre_goal(&goal)) goto end;
+    } else {
+        int yaw = from.yaw_deg + (command == RC2_LEFT ? -5 : command == RC2_RIGHT ? 5 : 0);
+        int pitch = from.pitch_deg + (command == RC2_UP ? 5 : command == RC2_DOWN ? -5 : 0);
+        if (abs(yaw) > MOTOR_PAN_HALF_SPAN_DEG || abs(pitch - 30) > MOTOR_TILT_HALF_SPAN_DEG ||
+            !pose_at(yaw, pitch, &goal)) goto end;
+        if (command == RC2_LEFT || command == RC2_RIGHT) goal.pitch_raw = from.pitch_raw;
+        else goal.yaw_raw = from.yaw_raw;
+    }
+    int yaw_min, yaw_max, pitch_min, pitch_max;
+    if (!servo_position_limits(MOTOR_YAW_ID, &yaw_min, &yaw_max) ||
+        !servo_position_limits(MOTOR_PITCH_ID, &pitch_min, &pitch_max) ||
+        from.yaw_raw < yaw_min || from.yaw_raw > yaw_max || goal.yaw_raw < yaw_min || goal.yaw_raw > yaw_max ||
+        from.pitch_raw < pitch_min || from.pitch_raw > pitch_max || goal.pitch_raw < pitch_min || goal.pitch_raw > pitch_max)
+        goto end;
+
+    int yaw_delta = abs(from.yaw_raw - goal.yaw_raw), pitch_delta = abs(from.pitch_raw - goal.pitch_raw);
+    int yaw_tol = yaw_delta / 2 < 9 ? yaw_delta / 2 : 9;
+    int pitch_tol = pitch_delta / 2 < 9 ? pitch_delta / 2 : 9;
+    bool yaw_moves = yaw_delta != 0, pitch_moves = pitch_delta != 0;
+    if ((yaw_moves && (!target_profile(MOTOR_YAW_ID, from.yaw_raw, 0) ||
+                       !torque_engage_if_released(MOTOR_YAW_ID) || !target(MOTOR_YAW_ID, goal.yaw_raw))) ||
+        (pitch_moves && (!target_profile(MOTOR_PITCH_ID, from.pitch_raw, 0) ||
+                         !torque_engage_if_released(MOTOR_PITCH_ID) || !target(MOTOR_PITCH_ID, goal.pitch_raw))))
+        goto end;
+
+    start = xTaskGetTickCount();
+    while ((yaw_moves || pitch_moves) && xTaskGetTickCount() - start < pdMS_TO_TICKS(MOTOR_PROFILE_MS)) {
+        if (!guard()) goto end;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    do {
+        uint8_t yaw = 0, pitch = 0;
+        if (!guard() || (yaw_moves && !servo_read(MOTOR_YAW_ID, MOTOR_REG_MOVING, 1, &yaw)) ||
+            (pitch_moves && !servo_read(MOTOR_PITCH_ID, MOTOR_REG_MOVING, 1, &pitch)) ||
+            yaw > 1 || pitch > 1 || !read_pose(&actual)) goto end;
+        if (yaw == 0 && pitch == 0 && abs(actual.yaw_raw - goal.yaw_raw) <= (yaw_moves ? yaw_tol : 9) &&
+            abs(actual.pitch_raw - goal.pitch_raw) <= (pitch_moves ? pitch_tol : 9)) { ok = true; break; }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    } while (xTaskGetTickCount() - start < pdMS_TO_TICKS(MOTOR_PROFILE_MS + 450));
+
+end:
+    if (may_have_power) {
+        bool released = ok && guard() && torque_release();
+        s_motion_guard = NULL; /* Cleanup must run even when guard is revoked. */
+        if (!released) remote_emergency_off(latch);
+        bool off = rail_set(false);
+        if (!off) {
+            remote_emergency_off(latch);
+            off = rail_set(false);
+        }
+        s_shutdown_unconfirmed = !off;
+        ok = ok && released && off;
+    }
+    s_motion_guard = NULL;
+    s_busy = false;
+    return ok && guard();
+}
+
 /* Relative glances keep their bounded envelope; HOME is absolute. */
 bool motor_look(i2c_master_bus_handle_t bus, const char *direction)
 {

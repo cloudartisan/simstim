@@ -4,6 +4,7 @@ No daemon listener or device is started: both channels use Unix socketpairs.
 ESP TLS is replaced at its byte I/O boundary by Python's TLS 1.2 PSK client.
 """
 import ctypes as C
+import http.client
 import os
 import select
 import socket
@@ -16,6 +17,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -37,6 +39,8 @@ def compile_firmware(build):
     lo = speaker.index('static void controls(')
     hi = speaker.index('static bool speaker_tx_init(')
     (build / 'controls.inc').write_text(speaker[lo:hi])
+    media = speaker.index('#if SIMSTIM_CONSOLE_PORT\nextern bool camera_rc2_frame(')
+    (build / 'rc2_hardware.inc').write_text(speaker[media:lo])
     lo = speaker.index('static uint8_t *update_pcm;')
     mid = speaker.index('extern const uint8_t fail_clip[]')
     tail = speaker.index('static void tap_done(')
@@ -58,7 +62,9 @@ def compile_firmware(build):
     lib.joined_start.argtypes = (IO, IO, IDLE)
     lib.joined_run.argtypes = (C.c_int, C.c_int)
     lib.joined_run.restype = C.c_uint
-    for name in ('joined_taps', 'joined_holds', 'joined_faults'):
+    lib.joined_browser.argtypes = (C.c_int,)
+    lib.joined_browser.restype = C.c_uint
+    for name in ('joined_taps', 'joined_holds', 'joined_faults', 'joined_moves'):
         func = getattr(lib, name)
         func.argtypes = ()
         func.restype = C.c_uint
@@ -115,6 +121,200 @@ class JoinedFirmwareRC2(unittest.TestCase):
 
     def test_hold_then_tap(self):
         self.exercise((2, 1))
+
+    def test_chromium_through_daemon_and_native_controls(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest('Playwright is not installed')
+        playwright = self.enterContext(sync_playwright())
+        binary = os.environ.get('SIMSTIM_TEST_CHROMIUM', playwright.chromium.executable_path)
+        if not Path(binary).is_file():
+            self.skipTest('Chromium is not installed')
+        build = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='.joined-rc2-', dir=ROOT)))
+        native = compile_firmware(build)
+        control = dual.SharedControl(state_path=build / 'unused.json')
+        control.expected, control.console_enabled = PIN, True
+        primary, primary_thread = self.connect(control, False)
+        peers = [primary, None]
+        board_finished, faults = [], []
+
+        @IO
+        def tx(channel, address, length):
+            try:
+                self.send_fragments(peers[channel], C.string_at(address, length))
+                return length
+            except OSError:
+                return -1
+
+        @IO
+        def rx(channel, address, length):
+            try:
+                peer = peers[channel]
+                peer.settimeout(.006 if channel else .001)
+                data = peer.recv(length)
+                if not data:
+                    return -1
+                C.memmove(address, data, len(data))
+                return len(data)
+            except TimeoutError:
+                return 0
+            except OSError:
+                return -1
+
+        @IDLE
+        def idle():
+            time.sleep(.12)
+
+        self.assertGreater(native.joined_start(rx, tx, idle), 0)
+        self.send_fragments(primary, f'SIMSTIM_STANDALONE sha256={PIN} uptime_s=1 board_ready=1\n'.encode())
+        self.wait_for(lambda: control.connected)
+        secondary, handler = self.connect(control, True)
+        peers[1] = secondary
+        thread = threading.Thread(target=lambda: board_finished.append(native.joined_browser(secondary.fileno())),
+                                  daemon=True)
+        thread.start()
+        self.wait_for(lambda: control._console_peer is not None)
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='rc2-')))
+        host, login = 'console.example.invalid', 'operator@example.invalid'
+        origin = f'https://{host}'
+        ui = dual.BrowserConsole(directory / 's', dual.BrowserIngress(os.geteuid(), login, origin),
+                                control.browser_backend)
+        ui.start()
+        self.addCleanup(ui.close)
+        browser = playwright.chromium.launch(executable_path=binary, args=['--no-sandbox', '--mute-audio'])
+        self.addCleanup(browser.close)
+        page = browser.new_page()
+        page.set_default_timeout(6000)
+        page.on('pageerror', lambda exc: faults.append(str(exc)))
+        page.add_init_script('''
+          window.pcmProof = null;
+          const start = AudioBufferSourceNode.prototype.start;
+          AudioBufferSourceNode.prototype.start = function (...args) {
+            pcmProof = [this.buffer.sampleRate, this.buffer.numberOfChannels, this.buffer.getChannelData(0)[0]];
+            return start.apply(this, args);
+          };
+        ''')
+
+        def proxy(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if (url.scheme, url.netloc) != ('https', host):
+                route.abort()
+                return
+            fields = {'Host': 'localhost', 'Tailscale-User-Login': login,
+                      'X-Forwarded-Host': host, 'X-Forwarded-Proto': 'https'}
+            incoming = req.all_headers()
+            fields.update({key: incoming[key.lower()] for key in ('Origin', 'X-Simstim-CSRF')
+                           if key.lower() in incoming})
+            wire = [f'{req.method} {url.path} HTTP/1.1', *(f'{k}: {v}' for k, v in fields.items())]
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(6)
+                sock.connect(ui.path)
+                sock.sendall(('\r\n'.join(wire) + '\r\n\r\n').encode('ascii'))
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    headers = dict(response.getheaders())
+                    headers.pop('Connection')
+                    route.fulfill(status=response.status, headers=headers, body=response.read())
+
+        try:
+            page.route('**/*', proxy)
+            page.goto(origin, wait_until='domcontentloaded')
+            pixel = "Array.from(document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data)"
+            self.assertEqual(page.evaluate(pixel), [0, 0, 0, 0])
+            self.assertIsNone(control.browser_backend.tab)
+            page.get_by_role('button', name='Start', exact=True).click()
+            for _ in range(60):
+                if page.evaluate('pcmProof !== null'):
+                    break
+                page.wait_for_timeout(50)
+            self.assertEqual(faults, [])
+            self.assertEqual(page.evaluate('pcmProof'), [16000, 1, -1])
+            self.assertEqual(page.evaluate(pixel), [255, 0, 0, 255])
+            with page.expect_response(lambda r: r.url.endswith('/api/move/home')) as move:
+                page.get_by_role('button', name='Home', exact=True).click()
+            self.assertEqual(move.value.status, 204)
+            with page.expect_response(lambda r: r.url.endswith('/api/stop')) as stop:
+                page.get_by_role('button', name='Stop', exact=True).click()
+            self.assertEqual(stop.value.status, 204)
+            self.assertEqual(page.evaluate(pixel), [0, 0, 0, 0])
+            self.assert_retired(secondary)
+            self.join_thread(thread)
+            self.assertGreater(board_finished[0], 0)
+            self.assertEqual(native.joined_moves(), 1)
+            self.assertEqual(native.joined_faults(), 0)
+            self.assertIsNone(control.browser_backend.tab)
+        finally:
+            control.retire_console()
+            self.join_thread(thread)
+            primary.close()
+            self.join_thread(primary_thread)
+
+    def test_controller_owns_pair_and_cannot_resume_after_loss(self):
+        control = dual.SharedControl()
+        control.expected = PIN
+        control.console_enabled = True
+        primary, primary_thread = self.connect(control, False)
+        offer = b'1' * 32
+        primary.sendall(b'RC2 OFFER ' + offer + b'\n' +
+                        f'SIMSTIM_STANDALONE sha256={PIN} uptime_s=1 board_ready=1\n'.encode())
+        self.wait_for(lambda: control.connected)
+        secondary, handler = self.connect(control, True)
+        reader = secondary.makefile('rb', buffering=0)
+        self.addCleanup(reader.close)
+        self.send_fragments(secondary, b'RC2 PAIR ' + offer + b'\n')
+        self.assertEqual(reader.readline(), b'RC2 PAIRED\n')
+        self.assertIsNone(control.browser_backend.media('first'))
+
+        def exchange(function, expected, reply):
+            result = []
+            worker = threading.Thread(target=lambda: result.append(function()), daemon=True)
+            worker.start()
+            self.wait_for(lambda: control.browser_backend.pending is not None)
+            secondary.sendall(b'RC2 POLL\n')
+            self.assertEqual(reader.readline(), expected)
+            self.send_fragments(secondary, reply)
+            self.join_thread(worker)
+            return result[0]
+
+        self.assertIs(exchange(lambda: control.browser_backend.start('first'),
+                               b'RC2 START\n', b'RC2 OK\n'), True)
+        self.assertFalse(control.browser_backend.start('second'))
+        self.assertFalse(control.browser_backend.move('second', 'left'))
+        video, audio = b'\xf8\x00' * 19200, b'\x68\x01' * 1280
+        self.assertEqual(exchange(lambda: control.browser_backend.media('first'), b'RC2 MEDIA\n',
+                                  b'RC2 DATA 38400 2560\n' + video + audio), (video, audio))
+        self.assertIs(exchange(lambda: control.browser_backend.move('first', 'left'),
+                               b'RC2 LEFT\n', b'RC2 OK\n'), True)
+        result = []
+        reader_thread = threading.Thread(target=lambda: result.append(control.browser_backend.media('first')),
+                                         daemon=True)
+        reader_thread.start()
+        self.wait_for(lambda: control.browser_backend.pending is not None)
+        secondary.sendall(b'RC2 POLL\n')
+        self.assertEqual(reader.readline(), b'RC2 MEDIA\n')
+        secondary.sendall(b'RC2 DATA 38400 2560\n' + video[:32])
+        self.assertTrue(control.browser_backend.stop('first'))
+        self.assert_retired(secondary)
+        self.join_thread(handler)
+        self.join_thread(reader_thread)
+        self.assertEqual(result, [None])
+        self.assertIsNone(control.browser_backend.media('first'))
+        # The same physical board can pair again, but traffic without a new
+        # Start may not inherit the prior grant or outstanding media.
+        again, again_handler = self.connect(control, True)
+        again_reader = again.makefile('rb', buffering=0)
+        self.addCleanup(again_reader.close)
+        again.sendall(b'RC2 PAIR ' + offer + b'\nRC2 POLL\n')
+        self.assertEqual(again_reader.readline(), b'RC2 PAIRED\n')
+        self.assertEqual(again_reader.readline(), b'RC2 IDLE\n')
+        self.assertFalse(control.browser_backend.move('first', 'left'))
+        primary.close()
+        self.join_thread(primary_thread)
+        self.assert_retired(again)
+        self.join_thread(again_handler)
 
     def exercise(self, order):
         build = tempfile.TemporaryDirectory(prefix='.joined-rc2-', dir=ROOT)
