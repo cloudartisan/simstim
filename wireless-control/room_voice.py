@@ -10,6 +10,7 @@ import zlib
 MAX_IN, MAX_OUT = 256000, 320000  # 8 and 10 seconds, S16_LE/mono/16 kHz
 PREFIX = re.compile(r'^(?:(?:hey|okay|ok) )?(?:wintermute|winter mute)(?: |$)')
 SPECIALIST = re.compile(r'^(?:(?:ask|hey|okay|ok) )?(?:dixie(?: flatline)?|flat ?line)(?: |$)')
+SWITCH = re.compile(r'^switch to (wintermute|winter mute|dixie(?: flatline)?|flat ?line)(?: |$)')
 PRIVATE = re.compile(r'\b(?:passwords?|credentials?|secrets?|tokens?|emails?|inbox|my files|private|vault|secondbrain|phone number|home address|calendar|hindsight)\b')
 ROLE = re.compile(r'\b(?:evidence|verify|verification|fact check|historical source|archive|provenance)\b')
 POLICY = ('This is a shared room speaker. Answer in at most two short ordinary sentences, in plain speech. '
@@ -39,14 +40,21 @@ class Room:
         # Narrow whole-utterance alias for a known small-Vosk name substitution.
         # This is post-gesture parsing, never a wake trigger.
         if text == 'hey winter you': text = 'hey wintermute'
-        pref = PREFIX.match(text)
-        if pref:
-            self.agent = 'wintermute'
-            text = text[pref.end():]
-        name = SPECIALIST.match(text)
-        if name:
-            self.agent = 'flatline'
-            text = text[name.end():]
+        switch = SWITCH.match(text)
+        if switch:
+            target = switch.group(1)
+            self.agent = 'flatline' if target in ('dixie', 'dixie flatline', 'flatline', 'flat line') else 'wintermute'
+            text = text[switch.end():]
+            pref, name = None, switch
+        else:
+            pref = PREFIX.match(text)
+            if pref:
+                self.agent = 'wintermute'
+                text = text[pref.end():]
+            name = SPECIALIST.match(text)
+            if name:
+                self.agent = 'flatline'
+                text = text[name.end():]
         if text in ('stop', 'cancel', 'stop listening', 'never mind', 'goodbye', 'end conversation'):
             self.history.clear(); self.agent = 'wintermute'
             return 'stop', ''
