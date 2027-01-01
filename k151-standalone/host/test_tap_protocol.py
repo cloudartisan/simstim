@@ -50,6 +50,12 @@ class TapProtocolTests(unittest.TestCase):
         # Every accepted response is built by exact matching against this request.
         self.assertEqual(len(re.findall(r'snprintf\(expected,sizeof\(expected\),"TAP_(?:NONE|FAIL|AUDIO) %s",id\)', SOURCE)), 3)
 
+    def test_touch_wake_is_consumed_without_changing_hold_threshold(self):
+        controls = SOURCE[SOURCE.index("static void controls("):]
+        self.assertIn("wake_touch=board_touch_activity()", controls)
+        self.assertIn("down&&armed&&!wake_touch", controls)
+        self.assertIn("held>=pdMS_TO_TICKS(850)", controls)
+
 
 if __name__ == "__main__":
     unittest.main()
