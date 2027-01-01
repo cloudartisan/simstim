@@ -33,16 +33,25 @@
 #define LCD_PCLK_HZ (40 * 1000 * 1000)
 #define PY32_VM_EN_REG 0x05
 #define LTR_COUNTS_REG 0x8d
+#define LCD_BACKLIGHT_REG 0x99
+#define LCD_BACKLIGHT_FULL 25u /* Existing boot setting: 3.0 V DLDO1. */
+#define LCD_BACKLIGHT_DIM 21u  /* 2.6 V DLDO1; optical visibility needs hardware validation. */
+#define IDLE_DIM_AFTER_S 60u
 #define TAG "simstim_board"
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_py32;
 static i2c_master_dev_handle_t s_ltr;
 static i2c_master_dev_handle_t s_touch;
+static i2c_master_dev_handle_t s_axp;
 static spi_device_handle_t s_lcd;
 static bool s_ltr_ready;
 static SemaphoreHandle_t screen_lock;
 static bool portrait_visible;
+static bool screen_dimmed;
+static uint32_t current_uptime_s;
+static uint32_t last_activity_s;
+static uint32_t last_animation_s;
 #include "idle_portrait.h"
 static uint16_t s_frame[LCD_WIDTH * LCD_HEIGHT];
 _Static_assert(sizeof(idle_portrait) == sizeof(s_frame), "portrait must fill the panel");
@@ -98,23 +107,22 @@ static esp_err_t init_i2c_bus(void)
 static esp_err_t init_power_and_io(void)
 {
 
-    i2c_master_dev_handle_t axp = NULL;
-    ESP_RETURN_ON_ERROR(add_i2c_device(AXP2101_ADDR, 400000, &axp), TAG, "AXP attach");
+    ESP_RETURN_ON_ERROR(add_i2c_device(AXP2101_ADDR, 400000, &s_axp), TAG, "AXP attach");
     /* Preserve the established AXP2101 boot power sequence and exact register values. */
     uint8_t value = 0;
-    ESP_RETURN_ON_ERROR(reg_read(axp, 0x90, &value, 1, 100), TAG, "AXP read 90");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x90, value | 0xb4), TAG, "AXP write 90a");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x99, 0x1e - 5), TAG, "AXP write 99");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x97, 0x1e - 2), TAG, "AXP write 97");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x69, 0x35), TAG, "AXP write 69");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x30, 0x3f), TAG, "AXP write 30");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x90, 0xbf), TAG, "AXP write 90b");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x94, 28), TAG, "AXP write 94");
-    ESP_RETURN_ON_ERROR(reg_write(axp, 0x95, 28), TAG, "AXP write 95");
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x90, &value, 1, 100), TAG, "AXP read 90");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x90, value | 0xb4), TAG, "AXP write 90a");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, LCD_BACKLIGHT_REG, LCD_BACKLIGHT_FULL), TAG, "AXP write 99");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x97, 0x1e - 2), TAG, "AXP write 97");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x69, 0x35), TAG, "AXP write 69");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x30, 0x3f), TAG, "AXP write 30");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x90, 0xbf), TAG, "AXP write 90b");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x94, 28), TAG, "AXP write 94");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x95, 28), TAG, "AXP write 95");
     /* Readback is diagnostic only; it does not establish optical output. */
     uint8_t ldo_enable, backlight;
-    if (reg_read(axp, 0x90, &ldo_enable, 1, 100) == ESP_OK &&
-        reg_read(axp, 0x99, &backlight, 1, 100) == ESP_OK)
+    if (reg_read(s_axp, 0x90, &ldo_enable, 1, 100) == ESP_OK &&
+        reg_read(s_axp, LCD_BACKLIGHT_REG, &backlight, 1, 100) == ESP_OK)
         ESP_LOGI(TAG, "LCD backlight PMIC readback: enable=0x%02x level=0x%02x", ldo_enable, backlight);
     else
         ESP_LOGW(TAG, "LCD backlight PMIC readback unavailable");
@@ -450,6 +458,27 @@ bool board_init(void)
     return speaker_init(s_i2c);
 }
 
+/* AXP2101 DLDO1 supplies only the CoreS3 LCD backlight. Change its
+ * programmed rail voltage; do not enter ESP32 or panel sleep. */
+static bool backlight_set(uint8_t level)
+{
+    if (!s_axp || reg_write(s_axp, LCD_BACKLIGHT_REG, level) != ESP_OK) return false;
+    screen_dimmed = level == LCD_BACKLIGHT_DIM;
+    return true;
+}
+
+/* Called once on a touch-down edge. A wake touch is consumed by the caller,
+ * so it cannot also become a tap or a hold-to-speak gesture. */
+bool board_touch_activity(void)
+{
+    if (!xSemaphoreTake(screen_lock, pdMS_TO_TICKS(100))) return false;
+    const bool woke = screen_dimmed;
+    last_activity_s = current_uptime_s;
+    if (woke) (void)backlight_set(LCD_BACKLIGHT_FULL);
+    xSemaphoreGive(screen_lock);
+    return woke;
+}
+
 /* Frame transitions hold screen_lock. Readers must see revocation before the warning
  * transfer, without waiting on that transfer or the periodic sensor poll. */
 static atomic_uint room_phase;
@@ -465,6 +494,8 @@ bool board_room_active(enum room_phase phase) {
 bool board_room_frame(unsigned agent,enum room_phase previous,enum room_phase phase,unsigned frame) {
     if(!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500)))return false;
     if(!board_room_active(previous)) { xSemaphoreGive(screen_lock); return false; }
+    last_activity_s=current_uptime_s;
+    if(screen_dimmed)(void)backlight_set(LCD_BACKLIGHT_FULL);
     uint16_t counts=0; uint8_t touches=0;
     bool healthy=poll_ltr(&counts)&&s_touch&&reg_read(s_touch,2,&touches,1,50)==ESP_OK&&touches<=1;
     bool ok=false;
@@ -502,12 +533,26 @@ void board_room_end(void) {
 void board_tick(uint32_t uptime_s)
 {
     if (!xSemaphoreTake(screen_lock,0)) return;
+    current_uptime_s = uptime_s;
+    if (!last_animation_s) last_animation_s = uptime_s;
     static uint32_t last_log_s;
     uint16_t counts = 0;
     const bool count_valid = poll_ltr(&counts);
     if (!count_valid) atomic_store(&room_phase,PHASE_NONE);
     uint8_t touches=0; bool touch_valid=s_touch && reg_read(s_touch,0x02,&touches,1,50)==ESP_OK && touches<=1;
     if (count_valid && touch_valid) {
+        if (board_room_active(PHASE_NONE) && uptime_s - last_activity_s >= IDLE_DIM_AFTER_S && !screen_dimmed)
+            (void)backlight_set(LCD_BACKLIGHT_DIM);
+        if (board_room_active(PHASE_NONE) && !screen_dimmed && portrait_visible &&
+            uptime_s - last_animation_s >= 4) {
+            memcpy(s_frame, idle_portrait, sizeof(s_frame));
+            /* A tiny breathing glint in the lower-right margin; preserve the
+             * portrait and labels by rebuilding each frame from the source. */
+            const unsigned pulse = (uptime_s / 4) % 3;
+            for (unsigned i = 0; i <= pulse; ++i) pixel(302 + i, 216 + pulse - i, 0x7fff);
+            if (lcd_flush() == ESP_OK) last_animation_s = uptime_s;
+            else ESP_LOGE(TAG, "LCD idle animation transfer failed");
+        }
         if (!portrait_visible && board_room_active(PHASE_NONE)) {
             memcpy(s_frame, idle_portrait, sizeof(s_frame));
             portrait_visible = lcd_flush() == ESP_OK;
@@ -515,6 +560,8 @@ void board_tick(uint32_t uptime_s)
             else ESP_LOGE(TAG, "LCD idle portrait draw failed; will retry");
         }
     } else {
+        /* Keep diagnostic warnings readable; only the display backlight changes. */
+        if (screen_dimmed) (void)backlight_set(LCD_BACKLIGHT_FULL);
         if (count_valid) atomic_store(&room_phase,PHASE_NONE);
         portrait_visible = false;
         /* Compose warnings on their own blank frame. */
@@ -534,6 +581,8 @@ void board_tick(uint32_t uptime_s)
 /* Serial command task holds the display until the one-shot activity ends. */
 bool board_look_cue(bool camera) {
     if (!xSemaphoreTake(screen_lock,pdMS_TO_TICKS(500))) return false;
+    last_activity_s=current_uptime_s;
+    if(screen_dimmed)(void)backlight_set(LCD_BACKLIGHT_FULL);
     atomic_store(&room_phase,PHASE_NONE);
     portrait_visible = false;
     memset(s_frame,0xff,sizeof(s_frame));
