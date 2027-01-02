@@ -60,3 +60,10 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run firmware host tests with sanitizers
         run: bash ble-fallback/tests/run_firmware_tests.sh
+      - name: Run the private console in Chromium with synthetic devices
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.65.2
+          python -m playwright install --with-deps chromium
+          python -c 'from pathlib import Path; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); assert Path(p.chromium.executable_path).is_file(); p.stop()'
+          python -m unittest discover -s ble-fallback/tests -p 'test_*console.py' -k chromium -v
+          python -m unittest discover -s ble-fallback/tests -p test_joined_rc2.py -k chromium -v

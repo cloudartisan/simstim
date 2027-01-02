@@ -170,8 +170,31 @@ static void defaults(void) {
     init_servo(2, test_raw_at_deg(SIMSTIM_MOTOR_PITCH_ZERO_RAW, 30, SIMSTIM_MOTOR_PITCH_DIRECTION));
 }
 static void synthetic_cue(unsigned view, void *context) { (void)view; (void)context; cue_calls++; }
+static TickType_t first_revocation;
+static bool always_may_move(void) { return true; }
+static bool may_move(void)
+{
+    if (!goal_writes || fake_ticks < 120) return true;
+    if (!first_revocation) first_revocation = fake_ticks;
+    return false;
+}
 int main(int argc, char **argv) {
     assert(argc == 2); defaults();
+    if (strcmp(argv[1], "rc2_abort") == 0) {
+        assert(!motor_rc2((void *)0x1, RC2_RIGHT, may_move));
+        assert(goal_history_count[0] == 2 && goal_history_count[1] == 0);
+        assert(first_revocation && fake_ticks - first_revocation <= 100);
+        assert(!(expander[0x05] & 1) && !regs[1][40] && !regs[2][40]);
+        return 0;
+    }
+    if (strcmp(argv[1], "rc2_nudge") == 0) {
+        assert(motor_rc2((void *)0x1, RC2_RIGHT, always_may_move));
+        assert(goal_history_count[0] == 2 && goal_history_count[1] == 0);
+        assert(goal_profile_ms[0][0] == 0 && goal_profile_ms[0][1] == 1200);
+        assert(goal_history[0][1] == test_raw_at_deg(SIMSTIM_MOTOR_YAW_ZERO_RAW, 5, SIMSTIM_MOTOR_YAW_DIRECTION));
+        assert(!(expander[0x05] & 1) && !regs[1][40] && !regs[2][40]);
+        return 0;
+    }
     if (strcmp(argv[1], "synthetic_ready") == 0) {
         assert(motor_calibration_ready());
         return 0;

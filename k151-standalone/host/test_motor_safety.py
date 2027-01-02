@@ -40,6 +40,7 @@ def render_config(values):
         "LINK_HOST", "LINK_PORT", "LINK_IDENTITY", "DEVICE_HOSTNAME", "BLE_PEER_ADDRESS"
     ):
         template = template.replace(f"@SIMSTIM_{name}@", '"test"' if name != "LINK_PORT" else "1")
+    template = template.replace("@SIMSTIM_CONSOLE_PORT@", "0")
     if "@" in template:
         raise AssertionError("unexpanded placeholder in generated public config")
     return template
@@ -156,6 +157,16 @@ class MotorBehaviorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("stage=survey_waypoint_1", result.stdout)
         self.assertIn("yaw_raw=440", result.stdout)
+
+    def test_rc2_revocation_aborts_in_progress_and_deenergizes_both_axes(self):
+        result = self.run_scenario("rc2_abort")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_rc2_nudge_drives_one_axis_and_deenergizes_after_settling(self):
+        result = self.run_scenario("rc2_nudge")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_absolute_home_from_offset(self):
         result = self.run_scenario("home")

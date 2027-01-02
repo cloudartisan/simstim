@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "wire_io.h"
+#include "remote_media.h"
+#include "mbedtls/platform_util.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -49,6 +51,7 @@
 #define CAM_RAW_BYTES (CAM_WIDTH * CAM_HEIGHT * 2u)
 #define CAM_DEVICE ESP_VIDEO_DVP_DEVICE_NAME
 #define CAM_TIMEOUT_MS 1500
+#define RC2_CAM_TIMEOUT_MS 120
 #define SURVEY_MAX_FRAMES 3u
 #define SURVEY_MAX_TOTAL_BYTES (SURVEY_MAX_FRAMES * CAM_RAW_BYTES)
 #define CAM_TAG "look_camera"
@@ -64,7 +67,7 @@ static void camera_failure(const char *stage, esp_err_t err, int saved_errno)
                 stage, (int)err, saved_errno, (unsigned)dma_free, (unsigned)dma_largest);
 }
 
-#define CAM_FAIL(stage, err) do { camera_failure(stage, err, errno); goto fail; } while (0)
+#define CAM_FAIL(stage, err) do { if (!guard) camera_failure(stage, err, errno); goto fail; } while (0)
 
 static const char s_base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -77,6 +80,7 @@ typedef struct {
     struct v4l2_buffer buffer;
     bool initialized;
     bool streaming;
+    bool scrub;
 } camera_session_t;
 
 static camera_session_t survey_session;
@@ -84,6 +88,7 @@ static retained_frame_t s_frames[SURVEY_MAX_FRAMES];
 static unsigned s_frame_count;
 static bool s_survey_active;
 static bool s_survey_ok;
+static bool s_camera_poisoned;
 
 static esp_err_t xioctl(int fd, unsigned long request, void *arg)
 {
@@ -92,20 +97,23 @@ static esp_err_t xioctl(int fd, unsigned long request, void *arg)
     return rc == 0 ? ESP_OK : ESP_FAIL;
 }
 
-static bool aw9523_camera_reset(i2c_master_bus_handle_t bus)
+static bool aw9523_camera_reset(i2c_master_bus_handle_t bus, rc2_guard_t guard)
 {
     i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = 0x58, .scl_speed_hz = 100000 };
     i2c_master_dev_handle_t aw = NULL;
     if (i2c_master_bus_add_device(bus, &cfg, &aw) != ESP_OK) return false;
+    const int timeout_ms = guard ? 25 : 100;
     uint8_t reg = 0x03, p1 = 0xff;
-    bool ok = i2c_master_transmit_receive(aw, &reg, 1, &p1, 1, 100) == ESP_OK;
+    bool ok = i2c_master_transmit_receive(aw, &reg, 1, &p1, 1, timeout_ms) == ESP_OK;
     /* P1_0 is CAM_RST, active low. Assert 50ms, then release 50ms. */
     const uint8_t assert_reset[] = {0x03, (uint8_t)(p1 & ~1u)};
-    ok = ok && i2c_master_transmit(aw, assert_reset, sizeof(assert_reset), 100) == ESP_OK;
-    if (ok) vTaskDelay(pdMS_TO_TICKS(50));
+    bool asserted = ok && (!guard || guard());
+    ok = asserted && i2c_master_transmit(aw, assert_reset, sizeof(assert_reset), timeout_ms) == ESP_OK;
+    if (asserted) vTaskDelay(pdMS_TO_TICKS(50));
     const uint8_t release_reset[] = {0x03, (uint8_t)(p1 | 1u)};
-    ok = ok && i2c_master_transmit(aw, release_reset, sizeof(release_reset), 100) == ESP_OK;
+    bool released = asserted && i2c_master_transmit(aw, release_reset, sizeof(release_reset), timeout_ms) == ESP_OK;
+    ok = ok && released && (!guard || guard());
     if (ok) vTaskDelay(pdMS_TO_TICKS(50));
     i2c_master_bus_rm_device(aw);
     return ok;
@@ -129,40 +137,74 @@ static esp_err_t setup_camera(i2c_master_bus_handle_t bus)
     return err;
 }
 
-static void session_close(camera_session_t *s)
+static void camera_fail_closed(i2c_master_bus_handle_t bus)
 {
+    /* If the DVP driver cannot confirm shutdown, fence all future captures
+     * and try to stop the sensor itself with its independent reset line. */
+    s_camera_poisoned = true;
+    const i2c_device_config_t cfg = { .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = 0x58, .scl_speed_hz = 100000 };
+    i2c_master_dev_handle_t aw;
+    if (i2c_master_bus_add_device(bus, &cfg, &aw) != ESP_OK) return;
+    uint8_t reset[] = {0x03, 0xff};
+    if (i2c_master_transmit_receive(aw, reset, 1, reset + 1, 1, 25) == ESP_OK) {
+        reset[1] &= (uint8_t)~1u;
+        (void)i2c_master_transmit(aw, reset, sizeof reset, 25);
+    }
+    i2c_master_bus_rm_device(aw);
+}
+
+static bool session_close(camera_session_t *s)
+{
+    bool stopped = true;
     if (s->fd >= 0 && s->streaming) {
         enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        (void)ioctl(s->fd, VIDIOC_STREAMOFF, &type);
+        stopped = xioctl(s->fd, VIDIOC_STREAMOFF, &type) == ESP_OK;
         s->streaming = false;
     }
     if (s->mapping && s->mapping != MAP_FAILED) {
-        munmap(s->mapping, s->mapping_len); s->mapping = MAP_FAILED;
+        /* Never race active DMA with a scrub if STREAMOFF failed. */
+        if (s->scrub && stopped) mbedtls_platform_zeroize(s->mapping, s->mapping_len);
+        stopped = munmap(s->mapping, s->mapping_len) == 0 && stopped;
+        s->mapping = MAP_FAILED;
     }
     if (s->fd >= 0 && s->req.count) {
-        s->req.count = 0; (void)ioctl(s->fd, VIDIOC_REQBUFS, &s->req);
+        s->req.count = 0;
+        stopped = xioctl(s->fd, VIDIOC_REQBUFS, &s->req) == ESP_OK && stopped;
     }
-    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
-    if (s->initialized) { (void)esp_video_deinit(); s->initialized = false; }
+    if (s->fd >= 0) {
+        stopped = close(s->fd) == 0 && stopped;
+        s->fd = -1;
+    }
+    if (s->initialized) {
+        stopped = esp_video_deinit() == ESP_OK && stopped;
+        s->initialized = false;
+    }
+    return stopped;
 }
 
-static bool session_open(camera_session_t *s, i2c_master_bus_handle_t bus)
+static bool session_open(camera_session_t *s, i2c_master_bus_handle_t bus, rc2_guard_t guard)
 {
+    if (s_camera_poisoned) return false;
     memset(s, 0, sizeof(*s)); s->fd = -1; s->mapping = MAP_FAILED;
     errno = 0;
-    if (!aw9523_camera_reset(bus)) {
-        camera_failure("sensor_reset", ESP_FAIL, 0);
+    s->scrub = guard != NULL;
+    if ((guard && !guard()) || !aw9523_camera_reset(bus, guard)) {
+        if (!guard) camera_failure("sensor_reset", ESP_FAIL, 0);
         return false;
     }
+    if (guard && !guard()) return false;
     esp_err_t init_err = setup_camera(bus);
     if (init_err != ESP_OK) {
-        camera_failure("video_init", init_err, 0);
+        if (!guard) camera_failure("video_init", init_err, 0);
         return false;
     }
     s->initialized = true;
+    if (guard && !guard()) goto fail;
     s->fd = open(CAM_DEVICE, O_RDWR);
     if (s->fd < 0) CAM_FAIL("device_open", ESP_FAIL);
-    struct timeval timeout = {.tv_sec=CAM_TIMEOUT_MS/1000,.tv_usec=(CAM_TIMEOUT_MS%1000)*1000};
+    const int timeout_ms = guard ? RC2_CAM_TIMEOUT_MS : CAM_TIMEOUT_MS;
+    struct timeval timeout = {.tv_sec=timeout_ms/1000,.tv_usec=(timeout_ms%1000)*1000};
     if (xioctl(s->fd,VIDIOC_S_DQBUF_TIMEOUT,&timeout)!=ESP_OK) CAM_FAIL("timeout_config", ESP_FAIL);
     struct v4l2_capability cap = {0};
     if (xioctl(s->fd, VIDIOC_QUERYCAP, &cap) != ESP_OK ||
@@ -176,6 +218,7 @@ static bool session_open(camera_session_t *s, i2c_master_bus_handle_t bus)
         fmt.fmt.pix.height != CAM_HEIGHT || fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
         CAM_FAIL("format_query", ESP_FAIL);
     }
+    if (guard && fmt.fmt.pix.bytesperline && fmt.fmt.pix.bytesperline != CAM_WIDTH * 2u) goto fail;
     s->req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; s->req.memory = V4L2_MEMORY_MMAP; s->req.count = 1;
     if (xioctl(s->fd, VIDIOC_REQBUFS, &s->req) != ESP_OK || s->req.count != 1) CAM_FAIL("buffer_alloc", ESP_FAIL);
     memset(&s->buffer, 0, sizeof(s->buffer));
@@ -185,14 +228,18 @@ static bool session_open(camera_session_t *s, i2c_master_bus_handle_t bus)
     s->mapping_len = s->buffer.length;
     errno = 0;
     s->mapping = mmap(NULL, s->mapping_len, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, s->buffer.m.offset);
-    if (s->mapping == MAP_FAILED) CAM_FAIL("buffer_map", ESP_FAIL);
+    if (!s->mapping || s->mapping == MAP_FAILED) CAM_FAIL("buffer_map", ESP_FAIL);
     if (xioctl(s->fd, VIDIOC_QBUF, &s->buffer) != ESP_OK) CAM_FAIL("buffer_queue", ESP_FAIL);
+    if (guard && !guard()) goto fail;
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    /* Try STREAMOFF after a possibly partial RC2 startup failure. */
+    if (guard) s->streaming = true;
     if (xioctl(s->fd, VIDIOC_STREAMON, &type) != ESP_OK) CAM_FAIL("stream_start", ESP_FAIL);
     s->streaming = true;
     return true;
 fail:
-    session_close(s); return false;
+    if (!session_close(s) && guard) camera_fail_closed(bus);
+    return false;
 }
 
 static bool capture_frame(camera_session_t *s, uint8_t **out, size_t *out_size)
@@ -250,7 +297,7 @@ bool camera_survey_begin(i2c_master_bus_handle_t bus)
     memset(&survey_session,0,sizeof(survey_session));
     survey_session.fd=-1;
     survey_session.mapping=MAP_FAILED;
-    if (!session_open(&survey_session,bus)) {
+    if (!session_open(&survey_session,bus,NULL)) {
         s_survey_ok=false;
         return false;
     }
@@ -306,8 +353,29 @@ bool camera_survey_finish(void)
 bool look_camera_capture(i2c_master_bus_handle_t bus)
 {
     camera_session_t session; uint8_t *data=NULL; size_t size=0;
-    if(s_survey_active || !session_open(&session,bus))return false;
+    if(s_survey_active || !session_open(&session,bus,NULL))return false;
     bool ok=capture_frame(&session,&data,&size); session_close(&session);
     if(ok){wire_printf("LOOK_FRAME_BEGIN %u %u RGB565 %u\n",CAM_WIDTH,CAM_HEIGHT,(unsigned)size);emit_base64(data,size);wire_printf("LOOK_FRAME_END\n");fflush(stdout);heap_caps_free(data);}
     return ok;
+}
+
+bool camera_rc2_frame(i2c_master_bus_handle_t bus, uint8_t *video, rc2_guard_t guard)
+{
+    camera_session_t session;
+    if (!bus || !video || !guard || s_survey_active || !session_open(&session, bus, guard)) return false;
+    struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
+    /* Fresh STREAMON with a single queue buffer: one DQBUF, no requeue. */
+    bool ok = guard() && xioctl(session.fd, VIDIOC_DQBUF, &b) == ESP_OK &&
+              !(b.flags & V4L2_BUF_FLAG_ERROR) && b.index == 0 && b.bytesused == CAM_RAW_BYTES;
+    if (ok) {
+        enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        ok = xioctl(session.fd, VIDIOC_STREAMOFF, &type) == ESP_OK;
+        if (ok) {
+            session.streaming = false;
+            ok = rc2_camera_rgb565(video, session.mapping, guard);
+        }
+    }
+    bool stopped = session_close(&session);
+    if (!stopped) camera_fail_closed(bus);
+    return ok && stopped && guard();
 }

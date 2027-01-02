@@ -4,6 +4,10 @@
 #include <stdint.h>
 #define SAMPLES 320
 bool mic_open(void);
+bool mic_open_guarded(bool (*allowed)(void));
+bool mic_open_console(bool (*allowed)(void));
+/* 1 = full 20 ms block, 0 = no DMA block yet, -1 = loss or driver fault. */
+int mic_read_console(int16_t out[SAMPLES]);
 bool mic_frame(int16_t out[SAMPLES]);
 bool mic_close(void);
 enum room_phase { PHASE_NONE, PHASE_LISTEN, PHASE_WORK, PHASE_WAIT, PHASE_SPEAK };
