@@ -13,6 +13,8 @@ class IdlePortrait(unittest.TestCase):
         start = board.index('bool board_init(void)')
         end = board.index('/* Query paths share', start)
         helpers = '#include "idle_portrait.h"' if (MAIN / 'idle_portrait.h').is_file() else ''
+        text_renderer = board[board.index('/* 5x7 glyphs'):board.index('bool board_ambient_light')]
+        text_renderer = text_renderer.replace('static void draw_text(', 'static void draw_text_pixels(', 1)
         unit = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -59,8 +61,9 @@ static int reg_read(int d, int r, uint8_t *v, int n, int t) {
 static int reg_write(int d, int r, uint8_t v) {
     (void)d; if (r==0x99) { backlight_level=v; ++backlight_writes; } return ESP_OK;
 }
+''' + text_renderer + r'''
 static void draw_text(int x,int y,const char *text,int s,int c) {
-    (void)x; (void)y; (void)s; (void)c;
+    draw_text_pixels(x, y, text, s, c);
     if (!strcmp(text,"SIMSTIM")) cue=1;
     if (!strcmp(text,"CAMERA ON")) cue=2;
     if (!strcmp(text,"MOVING")) cue=3;
@@ -118,6 +121,16 @@ int main(void) {
     board_tick(13); assert(visible==16 && board_remote_shown());
     proximity=touch_ok=0;
     board_tick(14); assert(visible==(32|4|8) && !board_remote_shown());
+    /* Every non-space character in the warning has visible pixels in the LCD payload. */
+    const char warning[]="MIC MAY BE ON";
+    for (unsigned i=0; i<sizeof(warning)-1; ++i) {
+        bool ink=false;
+        for (unsigned y=90; y<111; ++y)
+            for (unsigned x=30+18*i; x<45+18*i; ++x)
+                ink |= s_frame[y*LCD_WIDTH+x]!=0xffff;
+        if (ink!=(warning[i]!=' ')) fprintf(stderr,"Incorrect warning glyph: %c\n",warning[i]);
+        assert(ink==(warning[i]!=' '));
+    }
     proximity=touch_ok=1;
     board_tick(15); assert(visible==32);
     assert(!board_rc2_show() && !board_remote_show() && !board_look_cue(false));
