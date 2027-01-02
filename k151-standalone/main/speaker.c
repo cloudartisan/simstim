@@ -27,6 +27,7 @@ extern const uint8_t clip[] asm("_binary_online_pcm_start"), endclip[] asm("_bin
 static i2c_master_dev_handle_t amp,touch,io;
 static i2s_chan_handle_t tx;
 static uint32_t remote_clock_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
+extern bool board_touch_activity(void);
 static bool aw16(uint8_t r,uint16_t v){uint8_t b[]={r,v>>8,v};return i2c_master_transmit(amp,b,3,100)==ESP_OK;}
 static bool rd(i2c_master_dev_handle_t h,uint8_t r,uint8_t*b,size_t n){return i2c_master_transmit_receive(h,&r,1,b,n,100)==ESP_OK;}
 static bool reset_release(bool release){uint8_t b[]={0x02,0};if(!rd(io,2,b+1,1))return false;b[1]=(b[1]&~4)|(release?4:0);return i2c_master_transmit(io,b,2,100)==ESP_OK;}
@@ -267,13 +268,13 @@ static bool rc2_execute(rc2_command_t command, rc2_media_t **out, rc2_guard_t gu
 }
 #endif
 
-static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);
+static void controls(void*bus){bool armed=false,down=false,overflow=false,consuming_override=false,wake_touch=false;int idle=0;char cmd[32];size_t used=0;bool active=false;wire_owner_t owner=WIRE_USB;uint32_t session=0;fcntl(0,F_SETFL,O_NONBLOCK);
 #if SIMSTIM_CONSOLE_PORT
  rc2_controls_set_cleanup(rc2_audio_cleanup);
 #endif
  for(;;){bool trigger=false,voice_trigger=false;static TickType_t touch_start;uint8_t touches=0;
  bool touch_valid=rd(touch,2,&touches,1)&&touches<=1;
- if(touch_valid){if(!touches){if(down&&armed){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;if(++idle>=3)armed=true;}else{if(!down)touch_start=xTaskGetTickCount();down=true;idle=0;}}else{armed=false;idle=0;down=false;}
+ if(touch_valid){if(!touches){if(down&&armed&&!wake_touch){TickType_t held=xTaskGetTickCount()-touch_start;voice_trigger=held>=pdMS_TO_TICKS(850);trigger=!voice_trigger;}down=false;wake_touch=false;if(++idle>=3)armed=true;}else{if(!down){touch_start=xTaskGetTickCount();wake_touch=board_touch_activity();}down=true;idle=0;}}else{armed=false;idle=0;down=false;wake_touch=false;}
  bool local_override=!touch_valid||touches!=0||trigger||voice_trigger;
  if(remote_wire_poll(local_override,remote_clock_ms()))consuming_override=true;
 #if SIMSTIM_CONSOLE_PORT

@@ -32,6 +32,13 @@ class Wire:
 
 
 class RoomDiagnosticTests(unittest.TestCase):
+    def test_spoken_switch_to_flatline_uses_specialist_profile(self):
+        adapter = room.Room(None, None, None)
+        self.assertEqual(adapter.intent('Switch to Flatline'), ('again', ''))
+        self.assertEqual(adapter.intent('what is two plus two?'), ('flatline', 'what is two plus two'))
+        self.assertEqual(adapter.intent('Switch to Flatline, what is two plus two?'),
+                         ('flatline', 'what is two plus two'))
+
     def test_failure_reports_only_fixed_stage_and_keeps_existing_failure(self):
         failure = TimeoutError('test-private-content')
 

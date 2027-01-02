@@ -25,6 +25,28 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(s.exchange(denied, ident, 'wifi'), 'denied')
         self.assertEqual(s.exchange(denied, '01020305', 'ble'), 'denied')
 
+    def test_explicit_switch_to_flatline_selects_specialist(self):
+        s = room.Room(None, None, None)
+        self.assertEqual(s.intent('Switch to Flatline'), ('again', ''))
+        self.assertEqual(s.intent('what is two plus two?'), ('flatline', 'what is two plus two'))
+        self.assertEqual(s.intent('Switch to Flatline, what is two plus two?'),
+                         ('flatline', 'what is two plus two'))
+        self.assertEqual(s.intent('Switch to Wintermute'), ('again', ''))
+
+        pcm = bytes(32000)
+        sample = bytes(1600)
+        ident = '01020306'
+        header = f'ROOM_PCM {ident} {len(pcm)} {zlib.crc32(pcm):08x}' + chr(10)
+        wire = Wire([header.encode(), (f'ROOM_READY {ident}' + chr(10)).encode(),
+                     (f'ROOM_PLAYED {ident}' + chr(10)).encode()], pcm)
+        answers = []
+        s = room.Room(lambda _: 'Switch to Flatline, what is two plus two?',
+                      lambda agent, history, question: answers.append(agent) or 'Four.',
+                      lambda agent, text: sample)
+        self.assertEqual(s.exchange(wire, ident, 'wifi'), 'played')
+        self.assertIn((f'ROOM_WORK {ident} flatline' + chr(10)).encode(), wire.output)
+        self.assertEqual(answers, ['flatline'])
+
     def test_pause_and_followup(self):
         s = room.Room(None, None, None)
         self.assertEqual(s.intent('hey wintermute'), ('again', ''))

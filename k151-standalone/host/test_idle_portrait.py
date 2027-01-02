@@ -28,9 +28,17 @@ class IdlePortrait(unittest.TestCase):
 #define pdMS_TO_TICKS(n) (n)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
+#define LCD_BACKLIGHT_REG 0x99
+#define LCD_BACKLIGHT_FULL 25u
+#define LCD_BACKLIGHT_DIM 21u
+#define IDLE_DIM_AFTER_S 60u
 ''' + helpers + r'''
-static int screen_lock, locked, frames, lcd_error, cue, visible;
+static int screen_lock, locked, frames, lcd_error, cue, visible, animation_frames;
+static int backlight_level=25, backlight_writes;
 static bool portrait_visible;
+static bool screen_dimmed;
+static int s_axp;
+static uint32_t current_uptime_s, last_activity_s, last_animation_s;
 static int s_touch=1, s_i2c=1, proximity=1, touch_ok=1, polls;
 static uint16_t s_frame[LCD_WIDTH * LCD_HEIGHT];
 const uint8_t _binary_flatline_rgb565_start[LCD_WIDTH * LCD_HEIGHT * 2] = {0xa5};
@@ -48,6 +56,9 @@ static bool poll_ltr(uint16_t *v) { ++polls; *v=7; return proximity; }
 static int reg_read(int d, int r, uint8_t *v, int n, int t) {
     (void)d; (void)r; (void)n; (void)t; *v=0; return !touch_ok;
 }
+static int reg_write(int d, int r, uint8_t v) {
+    (void)d; if (r==0x99) { backlight_level=v; ++backlight_writes; } return ESP_OK;
+}
 static void draw_text(int x,int y,const char *text,int s,int c) {
     (void)x; (void)y; (void)s; (void)c;
     if (!strcmp(text,"SIMSTIM")) cue=1;
@@ -64,13 +75,24 @@ static void draw_text(int x,int y,const char *text,int s,int c) {
 static int lcd_flush(void) {
     ++frames; if (lcd_error) { cue=0; return -1; }
     if (!cue) {
-        assert(memcmp(s_frame, idle_portrait, sizeof(s_frame)) == 0);
+        const uint8_t *actual=(const uint8_t*)s_frame;
+        unsigned changed=0;
+        for (unsigned y=0;y<LCD_HEIGHT;++y) for(unsigned x=0;x<LCD_WIDTH;++x) {
+            const unsigned i=(y*LCD_WIDTH+x)*2;
+            if(actual[i]!=idle_portrait[i] || actual[i+1]!=idle_portrait[i+1]) {
+                assert(x>=302 && x<=304 && y>=216 && y<=218);
+                assert(actual[i]==0x7f && actual[i+1]==0xff);
+                ++changed;
+            }
+        }
+        assert(changed<=3);
+        if(changed) ++animation_frames;
     }
     visible=cue; cue=0; return ESP_OK;
 }
 ''' + board[start:end] + r'''
 int main(void) {
-    assert(board_init() && visible==0);
+    assert(board_init() && visible==0); s_axp=1;
     board_tick(1); assert(visible==0 && frames==1 && polls==1);
     board_tick(2); assert(frames==1 && polls==2);
     assert(board_look_cue(true) && visible==2 && locked);
@@ -102,6 +124,20 @@ int main(void) {
     assert(!board_room_frame(0,PHASE_NONE,PHASE_LISTEN,0) && visible==32);
     board_rc2_mic_pending(false);  /* Confirmed hardware shutdown, not just revocation. */
     board_tick(16); assert(visible==0 && !locked);
+    const int before_anim=frames, before_animated=animation_frames; board_tick(17);
+    assert(frames==before_anim+1 && animation_frames==before_animated+1);
+    assert(!board_touch_activity());
+    board_tick(76); assert(backlight_level==25);
+    board_tick(77); assert(backlight_level==21 && screen_dimmed);
+    assert(board_touch_activity() && backlight_level==25 && !screen_dimmed);
+    assert(!board_touch_activity());
+    board_tick(137); assert(backlight_level==21 && screen_dimmed);
+    /* Sensor warnings restore full brightness rather than becoming dimmed. */
+    proximity=0; board_tick(138); assert(backlight_level==25 && !screen_dimmed);
+    proximity=1; board_tick(139); assert(screen_dimmed);
+    assert(board_rc2_show() && visible==16 && backlight_level==25);
+    board_tick(210); assert(visible==16 && !screen_dimmed);
+    board_remote_hide(); board_tick(211); assert(visible==0 && screen_dimmed);
     return 0;
 }
 '''

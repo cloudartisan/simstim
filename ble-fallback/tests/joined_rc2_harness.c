@@ -260,6 +260,7 @@ static bool command_running(void) { return atomic_load(&slot) == RUNNING; }
 static int controls_fcntl(int fd, int op, int flags)
 { if (fd != 0 || op != F_SETFL || flags != O_NONBLOCK) ++faults; return 0; }
 #define fcntl controls_fcntl
+static bool board_touch_activity(void) { return false; }
 #include "controls.inc"
 #undef fcntl
 

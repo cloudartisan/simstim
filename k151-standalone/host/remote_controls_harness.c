@@ -144,6 +144,7 @@ static bool rc2_execute(rc2_command_t c, rc2_media_t **out, rc2_guard_t guard, v
 #endif
 
 /* Include the production controls function verbatim, like test_motor_dispatch. */
+static bool board_touch_activity(void) { return false; }
 #include "controls.inc"
 
 int main(int argc, char **argv)
